@@ -10,7 +10,7 @@
 # architecture-independent because its one native module, better-sqlite3 13, ships
 # prebuilt binaries for glibc and musl on x64 and arm64 inside its npm tarball and picks
 # the right one at runtime.
-FROM --platform=$BUILDPLATFORM node:26.13.1-alpine3.24@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5 AS build
+FROM --platform=$BUILDPLATFORM node:26.14.0-alpine3.24@sha256:0b8e30cad39525bc7475b098af04fae90f37a981945a51bc129288087ec9129f AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 # --ignore-scripts: `npm ci` from a lockfile runs `node-gyp rebuild` for better-sqlite3
@@ -44,15 +44,15 @@ RUN npm run build \
 # `docker compose config -q` over your stacks with the new version first.
 # Alpine's packages are not used for these: Alpine drops superseded versions from its
 # index, so an apk pin works until the day the build breaks.
-FROM docker:29.9.3-cli@sha256:5a7af0dcb0e46c803efe9b45371dd21cb500e5b4453250394ac6f06d49b6e6f1 AS docker-cli
-FROM docker/compose-bin:v5.7.0@sha256:a4de4851b16f18634f74de66f126d5de65f7c5cb5a9502d67ab83e9a96041a70 AS compose
+FROM docker:29.10.1-cli@sha256:4e60c31615e83523afbb59773b25d055c0da9edcd5f80a4c6a6eebad49de1a25 AS docker-cli
+FROM docker/compose-bin:v5.8.1@sha256:37ba7d58d1177e10aa5a1bd0053aab6b8c4e09f20f24f5f27b5684bd430164cb AS compose
 # buildx: a service with `build:` (one of your own images, or a fork) is built before it
 # is brought up, and without buildx compose falls back to the classic builder, which
 # cannot read BuildKit-only Dockerfiles.
-FROM docker/buildx-bin:0.38.1@sha256:0b7d9e66e81dd1155639421b8342f9731f8bb67cb11b58663f938d9c6e9b6eef AS buildx
+FROM docker/buildx-bin:0.39.1@sha256:65035f720fc63f266620394a62edcde2318b3611ceb50b77af984578d011a0d6 AS buildx
 
 # -------------------------------------------------------------------------- runtime
-FROM node:26.13.1-alpine3.24@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5
+FROM node:26.14.0-alpine3.24@sha256:0b8e30cad39525bc7475b098af04fae90f37a981945a51bc129288087ec9129f
 
 # git    -- all repository work (shipshape shells out to git rather than reimplementing it)
 # sqlite -- the sqlite3 CLI, so a backup job can take a consistent copy of the database

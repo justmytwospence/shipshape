@@ -19,6 +19,18 @@ updates:
       - dependency-name: "@types/node"
         update-types: [version-update:semver-major]
 
+  # The Raycast extension (raycast/): @raycast/api majors follow Raycast's releases, so
+  # every major is looked at.
+  - package-ecosystem: npm
+    directory: /raycast
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      raycast-minor-and-patch:
+        update-types: [minor, patch]
+
   - package-ecosystem: github-actions
     directory: /
     schedule:

@@ -1,0 +1,174 @@
+{
+  "$schema": "https://www.raycast.com/schemas/extension.json",
+  "name": "shipshape",
+  "title": "Shipshape",
+  "description": "Review, ship and monitor Docker Compose image updates with your self-hosted Shipshape bot.",
+  "icon": "extension-icon.png",
+  "author": "justmytwospence",
+  "license": "MIT",
+  "platforms": [
+    "macOS"
+  ],
+  "categories": [
+    "Developer Tools",
+    "System"
+  ],
+  "keywords": [
+    "docker",
+    "compose",
+    "updates",
+    "homelab",
+    "self-hosted",
+    "mcp"
+  ],
+  "preferences": [
+    {
+      "name": "mcpUrl",
+      "type": "textfield",
+      "required": true,
+      "title": "MCP URL",
+      "description": "The Streamable HTTP endpoint of your Shipshape MCP server.",
+      "placeholder": "https://shipshape.example.com/mcp"
+    },
+    {
+      "name": "dashboardUrl",
+      "type": "textfield",
+      "required": true,
+      "title": "Dashboard URL",
+      "description": "The base URL of the Shipshape web interface, used for links to updates, services and activity.",
+      "placeholder": "https://shipshape.example.com"
+    },
+    {
+      "name": "authMode",
+      "type": "dropdown",
+      "required": false,
+      "title": "Authentication",
+      "description": "OAuth signs in with the device authorization grant, discovered from the MCP URL. Bearer sends a static token.",
+      "default": "oauth",
+      "data": [
+        {
+          "title": "OAuth (device sign-in)",
+          "value": "oauth"
+        },
+        {
+          "title": "Bearer token",
+          "value": "bearer"
+        }
+      ]
+    },
+    {
+      "name": "token",
+      "type": "password",
+      "required": false,
+      "title": "Bearer Token",
+      "description": "The listener's MCP_TOKEN. Used only when Authentication is Bearer token.",
+      "placeholder": "MCP_TOKEN"
+    },
+    {
+      "name": "oauthClientId",
+      "type": "textfield",
+      "required": false,
+      "title": "OAuth Client ID",
+      "description": "A public client registered with your authorization server that allows the device authorization grant.",
+      "default": "shipshape-mcp"
+    },
+    {
+      "name": "oauthScope",
+      "type": "textfield",
+      "required": false,
+      "title": "OAuth Scope",
+      "description": "Space-separated scopes requested at sign-in.",
+      "default": "openid profile offline_access"
+    }
+  ],
+  "commands": [
+    {
+      "name": "inbox",
+      "title": "Show Inbox",
+      "subtitle": "Shipshape",
+      "description": "What is waiting on you, what is broken, what is ready to deploy and what happened recently.",
+      "mode": "view"
+    },
+    {
+      "name": "updates",
+      "title": "Search Updates",
+      "subtitle": "Shipshape",
+      "description": "Browse and act on image updates by stage, magnitude or text.",
+      "mode": "view"
+    },
+    {
+      "name": "services",
+      "title": "Search Services",
+      "subtitle": "Shipshape",
+      "description": "Every service in your compose files with its watch state, policy and history.",
+      "mode": "view"
+    },
+    {
+      "name": "activity",
+      "title": "Show Activity",
+      "subtitle": "Shipshape",
+      "description": "The deployment and event log, with a problems-only view.",
+      "mode": "view"
+    },
+    {
+      "name": "security",
+      "title": "Show Security Exposures",
+      "subtitle": "Shipshape",
+      "description": "Running services affected by followed security incidents, and the updates that fix them.",
+      "mode": "view"
+    },
+    {
+      "name": "menu-bar",
+      "title": "Show Decisions in Menu Bar",
+      "subtitle": "Shipshape",
+      "description": "The number of updates waiting on you, in the menu bar.",
+      "mode": "menu-bar",
+      "interval": "15m",
+      "preferences": [
+        {
+          "name": "hideWhenEmpty",
+          "type": "checkbox",
+          "required": false,
+          "title": "Menu Bar",
+          "label": "Hide when nothing needs attention",
+          "description": "Remove the icon from the menu bar while the inbox is empty.",
+          "default": false
+        }
+      ]
+    },
+    {
+      "name": "sign-in",
+      "title": "Sign in",
+      "subtitle": "Shipshape",
+      "description": "Sign in to your Shipshape MCP server with a device code.",
+      "mode": "view"
+    },
+    {
+      "name": "sign-out",
+      "title": "Sign out",
+      "subtitle": "Shipshape",
+      "description": "Forget the stored OAuth tokens.",
+      "mode": "no-view"
+    }
+  ],
+  "dependencies": {
+    "@raycast/api": "^2.14.1",
+    "@raycast/utils": "^2.3.3"
+  },
+  "devDependencies": {
+    "@raycast/eslint-config": "^2.2.0",
+    "@types/node": "^24",
+    "@types/react": "^19",
+    "eslint": "^9",
+    "prettier": "^3",
+    "typescript": "^5"
+  },
+  "scripts": {
+    "build": "ray build",
+    "dev": "ray develop",
+    "lint": "ray lint",
+    "fix-lint": "ray lint --fix",
+    "test": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test test/*.test.ts",
+    "smoke": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/smoke.ts"
+  }
+}

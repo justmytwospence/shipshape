@@ -245,6 +245,17 @@ npm run docs:build    # fails on any broken internal link
 - The headings `## When a rebase conflicts` and `## Retiring a fork` in
   `guides/forks.mdx` are link targets from the code; do not rename them.
 
+## Raycast extension
+
+`raycast/` is a standalone Raycast extension (its own `package.json`, `package-lock.json`,
+ESLint and Prettier, MIT), a client of the MCP server only: it never touches Docker. biome,
+tsc and the image ignore it. Use npm there, and keep logic without `@raycast/api` in
+`src/lib`, tested with `npm test` (node:test with type stripping: explicit `.ts` imports, no
+enums or parameter properties). Before committing a change there: `npm test`, `npm run lint`,
+`npx ray build -e dist -I`; CI's `raycast` job runs the same. A change to an MCP tool's
+arguments or result updates `raycast/src/lib/types.ts` and its fixtures in the same commit.
+The maintainer's Macs install it from a pinned commit (dotfiles `raycast.json`).
+
 ## Boundaries the tests enforce
 
 - `test/layering.test.ts`: nothing outside `src/web` imports it; views are imported

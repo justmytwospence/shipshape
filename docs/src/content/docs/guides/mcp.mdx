@@ -89,3 +89,11 @@ returns text with structured data beside it.
 
 The webhook sink's actions call back through `update_action` and `stack_action`, which is why
 cards offer them only while this server is enabled.
+
+## Raycast
+
+The repository's `raycast/` directory is a Raycast extension built on this server: the inbox,
+updates, services, activity and security exposures, a menu-bar count of decisions, and every
+action the server allows, each confirmed first. Set its **MCP URL** to this endpoint and its
+**Dashboard URL** to the web interface; its README covers sign-in. Install it with
+`npm ci && npm run dev` in that directory (stopping `dev` leaves it installed).

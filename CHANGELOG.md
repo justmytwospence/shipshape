@@ -4,6 +4,21 @@ Every notable change to shipshape, newest first. Versions follow
 [Semantic Versioning](https://semver.org/). While the version is 0.x, a minor release may
 change behaviour or configuration; such changes are listed first, under **Breaking**.
 
+## [0.2.2](https://github.com/justmytwospence/shipshape/releases/tag/v0.2.2) - 2026-12-21
+
+### Features
+
+- **raycast:** Add the Raycast extension ([c026b2e](https://github.com/justmytwospence/shipshape/commit/c026b2ecbe506ef8a11453dfb9c763ad4846a5d1))
+
+### Security
+
+- Update cross-spawn to 7.1.2 ([ca7b42b](https://github.com/justmytwospence/shipshape/commit/ca7b42b93417edcc3faa09fa414d35f24373507e))
+
+### Fixes
+
+- **notify:** Serialize delivery and bound retry drains ([c3dfde7](https://github.com/justmytwospence/shipshape/commit/c3dfde7f4d39bcfd9b9333b18da5b3ba855ab53e))
+- **deploy:** Recover partial compose failures safely ([207ae45](https://github.com/justmytwospence/shipshape/commit/207ae45a22d2beea17a28fadcb7f8d3849fd938e))
+
 ## [0.2.1](https://github.com/justmytwospence/shipshape/releases/tag/v0.2.1) - 2026-11-24
 
 ### Fixes

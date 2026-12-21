@@ -14,14 +14,19 @@ import { manualCommand } from './compose-cmd.ts'
  * exit 1, and the one container left was `created`. The alert said "running whatever it
  * was" at priority 4.
  *
- * rm-first is DOWN unless docker says every service is running, because its removal
- * certainly ran; for a plain `up`, a read that could not be made proves nothing either way.
+ * For recorded failures, an unknown post-command inventory proves nothing either way.
+ * Legacy rm-first failures without that evidence retain their removal-first wording.
  */
 export function downAfter(outcome: Extract<DeployOutcome, { ok: false }>, strategy: DeployTarget['strategy']): boolean {
-  if (outcome.phase !== 'up') return false
+  if (outcome.phase !== 'up' && outcome.phase !== 'rm') return false
   const after = outcome.after ?? []
   if (after.some((a) => a.state !== 'unknown' && !countsAsRunning(a.state))) return true
-  return strategy === 'rm-first' && !(after.length > 0 && after.every((a) => countsAsRunning(a.state)))
+  if (outcome.commandFailure) return false
+  return (
+    outcome.phase === 'up' &&
+    strategy === 'rm-first' &&
+    !(after.length > 0 && after.every((a) => countsAsRunning(a.state)))
+  )
 }
 
 /**
@@ -36,7 +41,10 @@ export function failureState(
   outcome: Extract<DeployOutcome, { ok: false }>,
   strategy: DeployTarget['strategy'],
 ): string {
-  if (outcome.phase === 'inspect') return 'Nothing was touched: shipshape does not guess whether a service is running.'
+  if (outcome.commandFailure?.exit.kind === 'interrupted')
+    return 'The Docker client did not confirm completion. The daemon may still be changing the services.'
+  if (outcome.phase === 'inspect')
+    return 'Nothing was touched in the running services: shipshape does not guess whether a service is running.'
   if (outcome.phase === 'pull') return 'Nothing was removed or recreated; the service is running whatever it was.'
   if (outcome.phase === 'build')
     return 'The build failed before anything was removed or recreated; the service is running whatever it was.'
@@ -51,8 +59,19 @@ export function failureState(
     }
   }
   if (outcome.phase === 'rm') {
-    return 'The old container may be partly stopped; nothing was recreated.'
+    return downAfter(outcome, strategy)
+      ? 'Docker shows a service is DOWN after removal failed; no recreate was attempted.'
+      : 'The old container may be partly stopped; nothing was recreated.'
   }
+  if (
+    outcome.commandFailure &&
+    outcome.after?.some(
+      ({ service }) =>
+        outcome.commandFailure!.before[service]?.[0]?.observation.id !==
+        outcome.commandFailure!.after[service]?.[0]?.observation.id,
+    )
+  )
+    return 'Docker still reports the services running; check the observed images below.'
   if (outcome.phase === 'refused') return 'Nothing was attempted.'
   return 'The change is in the checkout; the service is running whatever it was.'
 }
@@ -81,6 +100,14 @@ export function nextStep(
     const rm = outcome.container ? ` (docker rm -f ${outcome.container})` : ''
     return `Remove that container${rm} or bring it up from its own compose project, then press ${again} on the update.`
   }
+  if (outcome.cause === 'ambiguous')
+    return `Check the containers and their Compose ownership; press ${again} only once the ambiguity is resolved.`
   if (outcome.phase === 'inspect') return `Press ${again} on the update once docker answers.`
+  if (outcome.commandFailure?.exit.kind === 'interrupted') {
+    return 'Confirm Docker has finished and inspect the affected containers before retrying or rolling back.'
+  }
+  if (outcome.commandFailure && outcome.after?.some((a) => a.state === 'unknown')) {
+    return `Check Docker and the containers’ Compose ownership before pressing ${again}.`
+  }
   return `Retry with:\n${manualCommand(target)}`
 }

@@ -1,6 +1,6 @@
 import { short } from '../updates/vocabulary.ts'
 import { parseImageRef } from '../images/ref.ts'
-import { missing, type ServiceObservation, type ServiceSnapshot } from './probe.ts'
+import { missing, type ContainerIdentity, type ServiceObservation, type ServiceSnapshot } from './probe.ts'
 
 /**
  * Whether a deploy may start anything, decided before it runs a single command.
@@ -101,6 +101,10 @@ export interface RecordedPlan extends RunPlan {
   at: string
   /** What each target service was, as read just before acting. */
   seen: ServiceSnapshot[]
+  /** Optional for the original v1 rows, which did not record container identities. */
+  inventory?: Record<string, ContainerIdentity[]>
+  /** Compose refs the command was about to apply; older plans have none. */
+  pins?: Record<string, string | null>
 }
 
 /** Running or restarting: either way docker is still trying to run it. */
@@ -294,6 +298,10 @@ export function readRecordedPlan(json: string | null): RecordedPlan | null {
     up: p.up,
     left: p.left,
     restored: Array.isArray(p.restored) ? p.restored : [],
+    ...(p.inventory && typeof p.inventory === 'object' && !Array.isArray(p.inventory)
+      ? { inventory: p.inventory }
+      : {}),
+    ...(p.pins && typeof p.pins === 'object' && !Array.isArray(p.pins) ? { pins: p.pins } : {}),
   }
 }
 

@@ -125,11 +125,9 @@ test('a container replaced mid-verify fails', () => {
 
 // ------------------------------------------------------------------------ exits
 
-test('a one-shot that finished cleanly is a success', () => {
-  // Restart policy distinguishes it, which beats the hard-coded service list kept
-  // elsewhere in this repo.
+test('a clean exit is not a running deploy', () => {
   const out = v().push([{ obs: obs({ state: 'exited', exitCode: 0, restartPolicy: 'no' }) }], 5000)
-  assert.equal(out?.kind, 'passed')
+  assert.equal(out?.kind, 'failed')
 })
 
 test('a service that exited non-zero fails', () => {
@@ -155,6 +153,82 @@ test('a deploy that did not change the image fails', () => {
 
 test('a matching image is not a finding', () => {
   assert.equal(v().push([{ obs: obs({ imageRef: 'app:2.0' }), expectedImageRef: 'app:2.0' }], 1000), null)
+})
+
+test('every restored group member must match its Compose pin', () => {
+  const ver = new Verifier(['svc', 'sibling'], [...snap(), ...snap({ service: 'sibling' })], cfg)
+  const healthy = { obs: obs({ imageRef: 'app:1.0', health: 'healthy' }), expectedImageRef: 'app:1.0' }
+  const sibling = (imageRef: string | null) => ({
+    obs: obs({ service: 'sibling', imageRef, health: 'healthy' }),
+    expectedImageRef: 'app:1.0',
+  })
+  assert.equal(ver.push([healthy, sibling(null)], 0), null)
+  assert.equal(ver.push([healthy, sibling(null)], 5000), null, 'missing image evidence cannot pass')
+  const verdict = ver.push([healthy, sibling('app:2.0')], 10_000)
+  assert.equal(verdict?.kind, 'failed')
+  assert.match(verdict!.detail, /sibling: running app:2\.0, compose says app:1\.0/)
+})
+
+test('group readiness is revoked when a settled sibling is paused, restarting, absent or starting', () => {
+  for (const change of [
+    { state: 'paused' },
+    { state: 'restarting' },
+    { found: false },
+    { health: 'starting' },
+  ] as const) {
+    const verifier = new Verifier(['svc', 'sibling'], snap(), cfg)
+    const fast = { obs: obs({ health: 'healthy' }) }
+    const slow = { obs: obs({ service: 'sibling', health: 'healthy' }) }
+    const starting = { obs: { ...slow.obs, health: 'starting' as const } }
+    assert.equal(verifier.push([fast, starting], 0), null)
+    assert.equal(verifier.push([fast, starting], 5000), null)
+    assert.equal(verifier.push([fast, slow], 10_000), null)
+    const regressed = verifier.push([{ obs: { ...fast.obs, ...change } }, slow], 15_000)
+    if ('found' in change) {
+      assert.equal(regressed?.kind, 'failed', 'a settled container that is now gone cannot pass')
+      continue
+    }
+    assert.equal(regressed, null)
+    assert.equal(verifier.push([fast, slow], 20_000), null, 'readiness must be earned again')
+    assert.equal(verifier.push([fast, slow], 25_000)?.kind, 'passed')
+  }
+})
+
+test('a rollback verifies the immutable ID instead of the old tag', () => {
+  const verifier = v()
+  const expectedImageId = 'sha256:original'
+  const sample = {
+    obs: obs({ imageRef: expectedImageId, imageId: expectedImageId, health: 'healthy' }),
+    expectedImageId,
+  }
+  assert.equal(verifier.push([sample], 0), null)
+  assert.equal(verifier.push([sample], 5000)?.kind, 'passed')
+})
+
+test('a matching rollback ref but different image ID cannot pass', () => {
+  const verifier = new Verifier(['svc', 'sibling'], snap(), cfg)
+  const baseline = { imageRef: 'app:1', imageId: 'sha256:original', health: 'healthy' as const }
+  const sample = (service: string, imageId = baseline.imageId) => ({
+    obs: obs({ ...baseline, service, imageId }),
+    expectedImageRef: baseline.imageRef,
+    expectedImageId: baseline.imageId,
+  })
+  assert.equal(verifier.push([sample('svc'), sample('sibling')], 0), null)
+  const verdict = verifier.push([sample('svc'), sample('sibling', 'sha256:retagged')], 5000)
+  assert.equal(verdict?.kind, 'failed')
+  assert.match(verdict!.detail, /sibling: running image ID sha256:retagged, expected original sha256:original/)
+})
+
+test('a replacement is reported before its image or health can authorize recovery', () => {
+  const verifier = v()
+  assert.equal(verifier.push([{ obs: obs({ id: 'old', imageRef: 'app:2' }), expectedImageRef: 'app:2' }], 0), null)
+  const verdict = verifier.push(
+    [{ obs: obs({ id: 'replacement', imageRef: 'app:3' }), expectedImageRef: 'app:2' }],
+    5000,
+  )
+  assert.equal(verdict?.kind, 'failed')
+  assert.equal(verdict.findings[0]?.code, 'recreated')
+  assert.deepEqual(verdict.containerIds, { svc: 'old' })
 })
 
 /**
@@ -272,7 +346,7 @@ test('inspect output becomes the fields the verifier reads', () => {
   assert.equal(parsed.health, 'unhealthy')
   assert.equal(parsed.restartCount, 3)
   assert.equal(parsed.imageRef, 'nginx:1.2.3')
-  assert.equal(parsed.ips['traefik'], '172.18.0.5')
+  assert.equal(parsed.ips.traefik, '172.18.0.5')
   assert.deepEqual(parsed.healthLog, ['connection refused'])
 })
 

@@ -9,8 +9,9 @@ process.env.DATA_DIR = dir
 delete process.env.REPO_DIR
 
 const { deploy } = await import('../src/deploy/run.ts')
+const { composeFiles, composeScope, ownsContainer } = await import('../src/deploy/compose-scope.ts')
 const { nextStep } = await import('../src/deploy/outcome.ts')
-const { composeCalls, fakeIo } = await import('./helpers/deploy-io.ts')
+const { composeCalls, fakeIo, identity, obs } = await import('./helpers/deploy-io.ts')
 type RecordedPlan = import('../src/deploy/runstate.ts').RecordedPlan
 type DeployTarget = import('../src/deploy/types.ts').DeployTarget
 
@@ -112,6 +113,7 @@ test('the plan is written down before anything is touched', async () => {
   assert.ok(recordedAt !== -1 && recordedAt < firstCompose, io.calls.join('\n'))
   assert.deepEqual(plan!.up, ['immich-server'])
   assert.equal(plan!.v, 1)
+  assert.equal(plan!.inventory?.['immich-server']?.[0]?.observation.id, obs('immich-server').id)
   assert.deepEqual(
     plan!.seen.map((s) => [s.service, s.state]),
     [
@@ -156,18 +158,156 @@ test('a compose failure after the plan carries the plan', async () => {
 test('a plain up that fails reads what compose left behind', async () => {
   // Compose recreates before it starts, so a start-time failure has already destroyed the
   // old container: on the real host the only container left was `created`.
-  const io = fakeIo({ bitwarden: ['running', 'created'] }, { exitCode: (c) => (c.includes(' up ') ? 1 : 0) })
+  const io = fakeIo({ bitwarden: ['running', 'running', 'created'] }, { exitCode: (c) => (c.includes(' up ') ? 1 : 0) })
   const out = await deploy(bitwarden, { io })
   assert.ok(!out.ok)
   assert.equal(out.phase, 'up')
   assert.deepEqual(out.after, [{ service: 'bitwarden', state: 'created' }])
-  assert.equal(io.calls.filter((c) => c === 'observe bitwarden').length, 2, 'once to plan, once after the failure')
+  assert.equal(
+    io.calls.filter((c) => c === 'observe bitwarden').length,
+    3,
+    'initial, after config, and after the failure',
+  )
 
   const blind = await deploy(bitwarden, {
-    io: fakeIo({ bitwarden: ['running', 'unreadable'] }, { exitCode: (c) => (c.includes(' up ') ? 1 : 0) }),
+    io: fakeIo({ bitwarden: ['running', 'running', 'unreadable'] }, { exitCode: (c) => (c.includes(' up ') ? 1 : 0) }),
   })
   assert.ok(!blind.ok)
   assert.deepEqual(blind.after, [{ service: 'bitwarden', state: 'unknown' }], 'a read that fails is not a guess')
+  assert.deepEqual(blind.commandFailure?.unreadable, ['bitwarden'])
+  assert.equal(blind.commandFailure?.after.bitwarden, undefined, 'unknown is not confirmed absence')
+  assert.equal(out.commandFailure?.after.bitwarden?.[0]?.observation.state, 'created')
+})
+
+test('failed removal records full before and after inventory without attempting up', async () => {
+  const io = fakeIo(
+    { 'immich-server': ['running', 'running', 'absent'], 'immich-machine-learning': 'exited' },
+    {
+      exitCode: (c) => (c.includes(' rm ') ? 1 : 0),
+    },
+  )
+  const out = await deploy(immich, { io })
+  assert.ok(!out.ok)
+  assert.equal(out.commandFailure?.phase, 'rm')
+  assert.deepEqual(out.commandFailure?.exit, { kind: 'exited', code: 1 })
+  assert.equal(out.commandFailure?.before['immich-server']?.[0]?.observation.state, 'running')
+  assert.deepEqual(out.commandFailure?.after['immich-server'], [])
+  assert.equal(out.commandFailure?.after['immich-machine-learning']?.[0]?.observation.state, 'exited')
+  assert.deepEqual(composeCalls(io.calls), ['compose -f immich/docker-compose.yaml rm -sf immich-server'])
+})
+
+test('duplicate managed containers refuse before any pull, build, removal or up, in either order', async () => {
+  for (const states of [
+    ['running', 'exited', 'created'],
+    ['created', 'exited', 'running'],
+  ]) {
+    const io = fakeIo(
+      {},
+      { inventory: async (p, s) => states.map((state, i) => identity(p, obs(s, { state, id: String(i).repeat(64) }))) },
+    )
+    const out = await deploy({ ...bitwarden, strategy: 'rm-first', pull: true, build: ['bitwarden'] }, { io })
+    assert.ok(!out.ok)
+    assert.equal(out.cause, 'ambiguous')
+    assert.deepEqual(composeCalls(io.calls), [])
+  }
+})
+
+test('a sole container with the wrong checkout, missing label, or wrong project blocks all commands', async () => {
+  for (const over of [{ workingDir: '/other/bitwarden' }, { workingDir: null }, { project: 'different' }]) {
+    const io = fakeIo({}, { inventory: async (p, s) => [identity(p, obs(s), over)] })
+    const out = await deploy({ ...bitwarden, strategy: 'rm-first', pull: true, build: ['bitwarden'] }, { io })
+    assert.ok(!out.ok)
+    assert.match(out.reason, /Compose project, working directory or config files do not match/)
+    assert.deepEqual(composeCalls(io.calls), [])
+  }
+})
+
+test('ownership requires the normalized, ordered Compose file set, even for stopped members', async () => {
+  const scope = composeScope(bitwarden.stack)
+  const [file] = composeFiles(scope)
+  const service = 'bitwarden'
+  const io = fakeIo({ [service]: 'running', parked: 'exited' })
+  const original = io.inventory
+  for (const configFiles of [null, '-', `${file},/other/override.yaml`, '/other/compose.yaml']) {
+    io.inventory = async (project, name) =>
+      (await original(project, name)).map((c) => (name === 'parked' ? { ...c, configFiles } : c))
+    const outcome = await deploy({ ...bitwarden, services: [service, 'parked'], pull: true }, { io })
+    assert.ok(!outcome.ok)
+    assert.match(outcome.reason, /config files do not match/)
+    assert.deepEqual(composeCalls(io.calls), [])
+  }
+
+  const [c] = await original(scope.project, service)
+  const override = join(scope.workingDir, 'compose.override.yaml')
+  const withOverride = { ...scope, files: [...scope.files, override] }
+  assert.ok(
+    ownsContainer(withOverride, service, {
+      ...c!,
+      configFiles: `${scope.workingDir}/./docker-compose.yaml,${override}`,
+    }),
+  )
+  assert.ok(!ownsContainer(withOverride, service, { ...c!, configFiles: `${override},${file}` }))
+})
+
+test('rm-first checks ownership again before up', async () => {
+  const io = fakeIo({ bitwarden: 'running' })
+  const original = io.inventory
+  io.inventory = async (p, s) =>
+    (await original(p, s)).map((c) =>
+      composeCalls(io.calls).length ? { ...c, configFiles: '/other/compose.yaml' } : c,
+    )
+  const outcome = await deploy({ ...bitwarden, strategy: 'rm-first' }, { io })
+  assert.ok(!outcome.ok)
+  assert.match(outcome.reason, /ownership could not be confirmed after removal; up was not attempted/)
+  assert.deepEqual(composeCalls(io.calls), ['compose -f bitwarden/docker-compose.yaml rm -sf bitwarden'])
+})
+
+test('a different effective Compose project refuses before pulling or carrying an absent service', async () => {
+  const io = fakeIo({ bitwarden: 'absent' }, { effectiveProject: async () => 'from-dotenv' })
+  const out = await deploy({ ...bitwarden, pull: true }, { io, carried: new Set(['bitwarden']) })
+  assert.ok(!out.ok)
+  assert.match(out.reason, /effective Compose project could not be confirmed/)
+  assert.deepEqual(composeCalls(io.calls), [])
+})
+
+test('a service stopped while Compose config was being checked is not brought up', async () => {
+  const io = fakeIo({ bitwarden: ['running', 'exited'] })
+  const out = await deploy(bitwarden, { io })
+  assert.ok(out.ok)
+  assert.deepEqual(out.up, [])
+  assert.deepEqual(composeCalls(io.calls), [])
+})
+
+test('inventory is checked after a second pull and after build, before recording or mutating', async () => {
+  for (const preparation of ['pull', 'build']) {
+    const io = fakeIo({ actual: 'running', 'actual-sync': ['exited', 'exited', 'running'] })
+    const inventory = io.inventory
+    io.inventory = async (project, service) => {
+      const first = await inventory(project, service)
+      const done = composeCalls(io.calls).filter((c) => c.includes(` ${preparation} `)).length
+      if (service === 'actual' && done === (preparation === 'pull' ? 2 : 1))
+        first.push(identity(project, obs(service, { state: 'created', id: 'c'.repeat(64) })))
+      return first
+    }
+    const out = await deploy(
+      { ...actual, pull: preparation === 'pull', build: preparation === 'build' ? ['actual'] : [] },
+      {
+        io,
+        record: () => assert.fail('ambiguous inventory is not a plan'),
+      },
+    )
+    assert.ok(!out.ok)
+    assert.equal(out.cause, 'ambiguous')
+    assert.ok(composeCalls(io.calls).every((c) => c.includes(` ${preparation} `)))
+  }
+})
+
+test('a carried service that independently stops during a build is not started', async () => {
+  const io = fakeIo({ bitwarden: ['running', 'running', { state: 'exited', restartPolicy: 'no' }] })
+  const out = await deploy({ ...bitwarden, build: ['bitwarden'] }, { io, carried: new Set(['bitwarden']) })
+  assert.ok(out.ok)
+  assert.deepEqual(out.up, [])
+  assert.deepEqual(composeCalls(io.calls), ['compose -f bitwarden/docker-compose.yaml build bitwarden'])
 })
 
 test('refusals still come before docker is asked', async () => {
@@ -213,7 +353,7 @@ test('only a service with no container is checked for an orphan', async () => {
 const actual: DeployTarget = { stack: 'actual', services: ['actual', 'actual-sync'], strategy: 'up', pull: true }
 
 test('a rolling redeploy pulls only what it will bring up, then looks again', async () => {
-  const io = fakeIo({ actual: 'running', 'actual-sync': ['exited', 'running'] })
+  const io = fakeIo({ actual: 'running', 'actual-sync': ['exited', 'exited', 'running'] })
   const out = await deploy(actual, { io })
   assert.deepEqual(composeCalls(io.calls), [
     'compose -f actual/docker-compose.yaml pull actual',
@@ -225,7 +365,7 @@ test('a rolling redeploy pulls only what it will bring up, then looks again', as
 })
 
 test('a service stopped during the pull is not brought up', async () => {
-  const io = fakeIo({ actual: ['running', 'exited'] })
+  const io = fakeIo({ actual: ['running', 'running', 'exited'] })
   const out = await deploy({ ...actual, services: ['actual'] }, { io })
   assert.deepEqual(composeCalls(io.calls), ['compose -f actual/docker-compose.yaml pull actual'])
   assert.ok(out.ok)

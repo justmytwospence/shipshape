@@ -1,5 +1,9 @@
-import { DockerUnreadable, missing, type ServiceObservation } from '../../src/deploy/probe.ts'
+import { createHash } from 'node:crypto'
+import { DockerUnreadable, missing, type ContainerIdentity, type ServiceObservation } from '../../src/deploy/probe.ts'
 import type { DeployIo } from '../../src/deploy/types.ts'
+import { basename, resolve } from 'node:path'
+import { env } from '../../src/env.ts'
+import { composeFiles, composeScope } from '../../src/deploy/compose-scope.ts'
 
 /**
  * A docker that records what it was asked, for tests of what a deploy runs.
@@ -22,7 +26,7 @@ export type Seen = string | Partial<ServiceObservation>
 export const obs = (service: string, over: Partial<ServiceObservation> = {}): ServiceObservation => ({
   service,
   found: true,
-  id: `${service}-1`,
+  id: createHash('sha256').update(service).digest('hex'),
   state: 'running',
   exitCode: null,
   restartCount: 0,
@@ -35,6 +39,25 @@ export const obs = (service: string, over: Partial<ServiceObservation> = {}): Se
   ips: {},
   ...over,
 })
+
+export function identity(
+  project: string,
+  observation: ServiceObservation,
+  over: Partial<ContainerIdentity> = {},
+): ContainerIdentity {
+  return {
+    observation,
+    name: observation.service,
+    project,
+    service: observation.service,
+    oneOff: false,
+    number: '1',
+    workingDir: `/repo/${project}`,
+    configFiles: `/repo/${project}/docker-compose.yaml`,
+    recoveryConfigFiles: null,
+    ...over,
+  }
+}
 
 export interface FakeIo extends DeployIo {
   /** Every call, in order: `observe <svc>`, `foreign <svc>`, the docker args joined, `verify <svcs>`. */
@@ -51,9 +74,9 @@ export function fakeIo(
   const calls: string[] = []
   const looks = new Map<string, number>()
   const { exitCode, ...rest } = over
-  return {
-    calls,
-    observe: async (_project, service) => {
+  const observe: DeployIo['observe'] =
+    over.observe ??
+    (async (_project, service) => {
       calls.push(`observe ${service}`)
       const n = looks.get(service) ?? 0
       looks.set(service, n + 1)
@@ -66,11 +89,23 @@ export function fakeIo(
         )
       }
       return typeof s === 'string' ? obs(service, { state: s }) : obs(service, s)
+    })
+  return {
+    calls,
+    observe,
+    inventory: async (project, service) => {
+      const observation = await observe(project, service)
+      const workingDir = resolve(env.repoDir, project === basename(env.repoDir) ? '.' : project)
+      const scope = composeScope(project === basename(env.repoDir) ? 'root' : project)
+      const configFiles = composeFiles(scope).join(',')
+      return observation.found ? [identity(project, observation, { workingDir, configFiles })] : []
     },
     foreign: async (_project, _stack, service) => {
       calls.push(`foreign ${service}`)
       return null
     },
+    effectiveProject: async (scope) => scope.project,
+    localImageId: async () => null,
     exec: async (args) => {
       const command = args.join(' ')
       calls.push(command)

@@ -268,6 +268,94 @@ export async function inspectService(
   return primary(found)
 }
 
+export const RECOVERY_CONFIG_FILES_LABEL = 'io.shipshape.recovery.config_files'
+
+export interface ContainerIdentity {
+  observation: ServiceObservation
+  name: string
+  project: string
+  service: string
+  oneOff: boolean
+  number: string | null
+  workingDir: string | null
+  configFiles: string | null
+  recoveryConfigFiles: string | null
+}
+
+/** Complete managed inventory, not the representative observation used by health probes. */
+export async function inspectServiceContainers(
+  project: string,
+  service: string,
+  exec: DockerExec = dockerExec,
+): Promise<ContainerIdentity[]> {
+  const label = 'com.docker.compose.'
+  const ps = async () =>
+    readPs(
+      await exec([
+        'ps',
+        '--all',
+        '--no-trunc',
+        '--filter',
+        `label=${label}project=${project}`,
+        '--filter',
+        `label=${label}service=${service}`,
+        '--format',
+        '{{.ID}}',
+      ]),
+    )
+  try {
+    const ids = await ps()
+    const listed = new Set(ids)
+    const uncertain = () => new DockerUnreadable(`docker listed inconsistent container identities for ${service}`)
+    if (listed.size !== ids.length || ids.some((id) => !/^[a-f0-9]{64}$/.test(id))) throw uncertain()
+    if (ids.length === 0) return []
+
+    const result = await exec(['container', 'inspect', ...ids])
+    const observations = readInspect(service, result)
+    if (observations === 'gone' || observations.length !== ids.length) throw uncertain()
+    const raw = JSON.parse(String(result.stdout)) as { Name?: string; Config?: { Labels?: Record<string, string> } }[]
+    const remaining = new Set(listed)
+    const inventory = observations.map((observation, i): ContainerIdentity => {
+      const c = raw[i]!
+      const labels = c.Config?.Labels
+      const oneOff = labels?.[`${label}oneoff`]?.toLowerCase()
+      if (
+        !observation.id ||
+        !remaining.delete(observation.id) ||
+        typeof c.Name !== 'string' ||
+        !/^\/?[\w][\w.-]*$/.test(c.Name) ||
+        !ALIVE.includes(observation.state) ||
+        labels?.[`${label}project`] !== project ||
+        labels[`${label}service`] !== service ||
+        (oneOff !== undefined && oneOff !== 'true' && oneOff !== 'false')
+      )
+        throw uncertain()
+      return {
+        observation,
+        name: c.Name.replace(/^\//, ''),
+        project,
+        service,
+        oneOff: oneOff === 'true',
+        number: labels[`${label}container-number`] || null,
+        workingDir: labels[`${label}project.working_dir`] || null,
+        configFiles: labels[`${label}project.config_files`] || null,
+        recoveryConfigFiles: labels[RECOVERY_CONFIG_FILES_LABEL] || null,
+      }
+    })
+    const confirmed = await ps()
+    if (
+      confirmed.length !== listed.size ||
+      new Set(confirmed).size !== listed.size ||
+      confirmed.some((id) => !listed.has(id))
+    )
+      throw uncertain()
+    return inventory.filter((c) => !c.oneOff)
+  } catch (err) {
+    if (err instanceof DockerUnreadable) throw err
+    throw new DockerUnreadable(`docker could not finish reading the container inventory for ${service}`)
+  }
+}
+
 export interface ServiceSnapshot {
   service: string
   imageRef: string | null
@@ -317,8 +405,8 @@ export function stackDir(stack: string, repoDir = env.repoDir): string {
  */
 export function foreignFrom(stdout: string, project: string, dir: string): string | null {
   for (const line of stdout.split('\n')) {
-    const [, proj, wd, name] = line.split('\t')
-    if (proj && proj !== project && wd && basename(wd) === dir) {
+    const [, proj, wd, name, oneOff] = line.split('\t')
+    if (proj && proj !== project && wd && basename(wd) === dir && oneOff?.toLowerCase() !== 'true') {
       return `compose project "${proj}" (${name ?? ''})`
     }
   }
@@ -345,7 +433,7 @@ export async function findForeign(
       '--filter',
       `label=com.docker.compose.service=${service}`,
       '--format',
-      '{{.ID}}\t{{.Label "com.docker.compose.project"}}\t{{.Label "com.docker.compose.project.working_dir"}}\t{{.Names}}',
+      '{{.ID}}\t{{.Label "com.docker.compose.project"}}\t{{.Label "com.docker.compose.project.working_dir"}}\t{{.Names}}\t{{.Label "com.docker.compose.oneoff"}}',
     ]),
   )
   return foreignFrom(lines.join('\n'), project, stackDir(stack))

@@ -35,7 +35,7 @@ writeFileSync(
 )
 // A rollback reverts in the live checkout, so the fixture has to be a repository.
 const q = { cwd: repo, stdio: 'ignore' as const }
-execFileSync('git', ['init', '-q'], q)
+execFileSync('git', ['init', '-q', '-b', 'main'], q)
 execFileSync('git', ['add', '-A'], q)
 execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'fixture'], q)
 const merge = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim()

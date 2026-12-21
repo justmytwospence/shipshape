@@ -33,6 +33,7 @@ writeFileSync(process.env.POLICY_FILE, 'notify:\n  sinks:\n    - { type: webhook
 delete process.env.SMTP_URL
 
 const sent: { title: string; body: string; priority: string; key?: string; status: string }[] = []
+let onDelivery: (() => void) | undefined
 globalThis.fetch = (async (_url: unknown, init: { body: unknown }) => {
   const p = JSON.parse(String(init.body)) as {
     title?: string
@@ -41,6 +42,7 @@ globalThis.fetch = (async (_url: unknown, init: { body: unknown }) => {
     key?: string
     status: string
   }
+  onDelivery?.()
   // Resolutions are bookkeeping, not messages: kept apart so counts mean "what was said".
   if (p.status === 'resolved') resolved.push(p.key!)
   else sent.push({ title: p.title!, body: p.message!, priority: String(p.priority), key: p.key, status: p.status })
@@ -53,7 +55,7 @@ const { deployChange } = await import('../src/deploy/run.ts')
 const { claimJob, dueJobs, enqueueDeploy, linkDeployUpdates, runDeployJob } = await import('../src/deploy/queue.ts')
 const { contextFor } = await import('../src/updates/verbs.ts')
 const { actionsFor } = await import('../src/updates/actions.ts')
-const { composeCalls, fakeIo } = await import('./helpers/deploy-io.ts')
+const { composeCalls, fakeIo, identity, obs } = await import('./helpers/deploy-io.ts')
 type DeployTarget = import('../src/deploy/types.ts').DeployTarget
 
 after(() => rmSync(root, { recursive: true, force: true }))
@@ -65,6 +67,7 @@ beforeEach(() => {
   )
   sent.length = 0
   resolved.length = 0
+  onDelivery = undefined
 })
 
 /** The block an operator would paste, one command per line. */
@@ -153,7 +156,7 @@ test('a Redeploy that could not ask docker names the button a rolling update off
 // ---------------------------------------------------------------- an up that fails
 
 test('a plain up that fails after recreating pages that the service is DOWN', async () => {
-  const io = fakeIo({ app: ['running', 'created'] }, { exitCode: (c) => (c.includes(' up ') ? 1 : 0) })
+  const io = fakeIo({ app: ['running', 'running', 'created'] }, { exitCode: (c) => (c.includes(' up ') ? 1 : 0) })
   await deployChange({ stack: 'scratch', services: ['app'], strategy: 'up' }, undefined, { io })
 
   assert.equal(sent.length, 1)
@@ -207,11 +210,10 @@ test('a failed verdict alerts once, from the rollback, not also "roll back by ha
   )
   await runDeployJob(claimJob(id)!, { io })
 
-  // The checkout here is not a git repository, so the automatic rollback fails at its first
-  // git command and says so. What matters is that it is the only thing said.
+  // An unproven merge cannot authorize a revert. The queue reports the refusal once.
   assert.equal(sent.length, 1, sent.map((s) => s.title).join('\n'))
-  assert.doesNotMatch(sent[0]!.title, /unhealthy after deploy/)
-  assert.match(sent[0]!.title, /rollback failed/)
+  assert.match(sent[0]!.title, /failed verification/)
+  assert.match(sent[0]!.body, /recorded merge commit cannot be read/)
 })
 
 test('a verifier that could not see still alerts, because nothing else will', async () => {
@@ -224,7 +226,7 @@ test('a verifier that could not see still alerts, because nothing else will', as
 
 // ---------------------------------------------------------------- an attempt that throws
 
-test('an attempt that throws is retried once before anyone is told', async () => {
+test('a throwing mutating command is an unknown exit, not an automatic retry', async () => {
   const db = getDb()
   const now = new Date().toISOString()
   const prId = Number(
@@ -250,28 +252,71 @@ test('an attempt that throws is retried once before anyone is told', async () =>
     return io
   }
 
-  const first = claimJob(id)!
-  assert.equal(first.attempts, 1)
-  await runDeployJob(first, { io: crashing({ minuspod: 'running' }) })
-
-  const row = () =>
-    db.prepare(`SELECT status, attempts FROM deploys WHERE id = ?`).get(id) as { status: string; attempts: number }
-  assert.equal(row().status, 'pending', 'the first throw is retried, not given up on')
-  assert.ok(
-    dueJobs().some((j) => j.id === id),
-    'and the next drain will pick it up',
-  )
-  assert.equal(sent.length, 0, 'nobody is paged about an attempt that is about to be retried')
-
-  // The retry finds the container the first attempt removed, and puts it back: its own
-  // recorded plan carries it.
-  const second = claimJob(id)!
-  assert.equal(second.attempts, 2)
-  const io = crashing({ minuspod: 'absent' })
-  await runDeployJob(second, { io })
-  assert.ok(io.calls.includes('compose -f minuspod/docker-compose.yaml up -d --no-deps minuspod'), io.calls.join('\n'))
-
-  assert.equal(row().status, 'error', "the second throw is a person's problem")
+  const io = crashing({ minuspod: 'running' })
+  await runDeployJob(claimJob(id)!, { io })
+  assert.deepEqual(db.prepare(`SELECT status, attempts FROM deploys WHERE id = ?`).get(id), {
+    status: 'failed',
+    attempts: 1,
+  })
+  assert.equal(claimJob(id), null)
   assert.equal(sent.length, 1)
-  assert.match(sent[0]!.title, /could not be run/)
+  assert.equal(sent[0]!.priority, '5')
+  assert.match(sent[0]!.body, /did not report a definite exit; the daemon may still be working/)
+})
+
+test('a failed Synapse recreation reports both real identities and refuses instead of guessing from a temporary name', async () => {
+  const db = getDb()
+  const now = new Date().toISOString()
+  const pr = db
+    .prepare(`INSERT INTO prs (number, branch, head_sha_pushed, state, scope, created_at, merge_commit_sha)
+    VALUES (474, 'synapse-1.167', 'sha', 'merged', 'tag-only', ?, ?)`)
+    .run(now, 'c'.repeat(40)).lastInsertRowid
+  const update = db
+    .prepare(`INSERT INTO updates (stack, service, image, from_tag, to_tag, magnitude, tier, state, detected_at, updated_at)
+    VALUES ('matrix', 'synapse', 'matrixdotorg/synapse', 'v1.166.0', 'v1.167.0', 'minor', 'auto', 'merged', ?, ?)`)
+    .run(now, now).lastInsertRowid
+  db.prepare(`INSERT INTO pr_updates (pr_id, update_id) VALUES (?, ?)`).run(pr, update)
+  enqueueDeploy({ prId: Number(pr), target: { stack: 'matrix', services: ['synapse'], strategy: 'up' }, now })
+  const id = dueJobs()[0]!.id
+  const old = obs('synapse', {
+    id: '95d1f2874cf5563c375dab34b16ca9ee476a94d1a076aa080d75244a65fdd567',
+    imageRef: 'matrixdotorg/synapse:v1.165.0',
+    imageId: 'sha256:old',
+  })
+  const temporary = obs('synapse', {
+    id: '0278b7f3bbd48c48044ad3ac81311198911922b78cbb787a0cdc62ce71fc7a8c',
+    state: 'created',
+    imageRef: 'matrixdotorg/synapse:v1.167.0',
+  })
+  const ownership = { workingDir: join(repo, 'matrix'), configFiles: join(repo, 'matrix/docker-compose.yaml') }
+  const io = fakeIo(
+    {},
+    {
+      exitCode: () => 1,
+      inventory: async (project) =>
+        composeCalls(io.calls).length === 0
+          ? [identity(project, old, ownership)]
+          : [
+              identity(project, { ...old, state: 'exited' }, ownership),
+              identity(project, temporary, { ...ownership, name: '407a206c3e10_synapse' }),
+            ],
+      pinned: () => new Map([['synapse', 'matrixdotorg/synapse:v1.167.0']]),
+    },
+  )
+  let finishedAtDelivery: unknown
+  let updateAtDelivery: unknown
+  onDelivery = () => {
+    finishedAtDelivery = db.prepare(`SELECT status FROM deploys WHERE id = ?`).get(id)
+    updateAtDelivery = db.prepare(`SELECT state FROM updates WHERE id = ?`).get(update)
+  }
+  await runDeployJob(claimJob(id)!, { io })
+  assert.deepEqual(composeCalls(io.calls), ['compose -f matrix/docker-compose.yaml up -d --no-deps synapse'])
+  assert.deepEqual(finishedAtDelivery, { status: 'failed' })
+  assert.deepEqual(updateAtDelivery, { state: 'merged' })
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0]!.key, 'shipshape:deploy:matrix')
+  assert.match(sent[0]!.body, /multiple managed containers for synapse/)
+  assert.match(sent[0]!.body, /synapse \(95d1f2874cf5, exited, matrixdotorg\/synapse:v1\.165\.0\)/)
+  assert.match(sent[0]!.body, /407a206c3e10_synapse \(0278b7f3bbd4, created, matrixdotorg\/synapse:v1\.167\.0\)/)
+  assert.doesNotMatch(sent[0]!.body, /docker (rm|start)|git revert/)
 })

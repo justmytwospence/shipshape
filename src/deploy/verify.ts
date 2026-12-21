@@ -25,7 +25,7 @@ import type { ServiceObservation, ServiceSnapshot } from './probe.ts'
  *    `consecutiveErrorLimit` from `failureLimit` for this reason: an instrument that is
  *    broken must not be read as the thing it measures being broken. Probe errors are
  *    recorded and never decide.
- * 3. **The image is checked once, explicitly.** A deploy that changed nothing -- because
+ * 3. **Every sample must match the expected image.** A deploy that changed nothing -- because
  *    compose reused a container, or the pull silently failed -- is not a success, and it
  *    is the failure this lab has actually experienced.
  */
@@ -62,7 +62,7 @@ export interface Finding {
 export type Verdict =
   | { kind: 'passed'; detail: string }
   | { kind: 'degraded'; findings: Finding[]; detail: string }
-  | { kind: 'failed'; findings: Finding[]; detail: string }
+  | { kind: 'failed'; findings: Finding[]; detail: string; containerIds?: Record<string, string> }
   | { kind: 'error'; detail: string }
 
 /** One service's accumulated evidence across samples. */
@@ -70,6 +70,7 @@ interface Track {
   okStreak: number
   runningSinceMs: number | null
   baselineRestarts: number | null
+  lastRestarts: number | null
   firstId: string | null
   restartingStreak: number
   probe5xx: number
@@ -82,8 +83,9 @@ export interface Sample {
   obs: ServiceObservation
   /** Undefined when the service declares no port, or probing is off. */
   probe?: { status: number } | { error: string }
-  /** The image reference the compose file now pins, for the one-shot match check. */
+  /** The image reference Compose now pins, and (on recovery) the original image ID. */
   expectedImageRef?: string | null
+  expectedImageId?: string
 }
 
 /**
@@ -95,7 +97,6 @@ export interface Sample {
 export class Verifier {
   private tracks = new Map<string, Track>()
   private cliErrors = 0
-  private imageChecked = false
 
   constructor(
     private readonly services: string[],
@@ -107,6 +108,7 @@ export class Verifier {
         okStreak: 0,
         runningSinceMs: null,
         baselineRestarts: null,
+        lastRestarts: null,
         firstId: null,
         restartingStreak: 0,
         probe5xx: 0,
@@ -119,7 +121,10 @@ export class Verifier {
 
   /** Feed one round of observations. Returns null while it needs more. */
   push(samples: Sample[], elapsedMs: number): Verdict | null {
-    if (samples.length === 0) {
+    // Only a complete round may pass. A blind round also breaks readiness streaks.
+    const byService = new Map(samples.map((s) => [s.obs.service, s]))
+    if (samples.length !== this.services.length || this.services.some((s) => !byService.has(s))) {
+      for (const t of this.tracks.values()) this.resetReadiness(t)
       this.cliErrors++
       // Three failures to observe anything is an instrument problem. Rolling back on it
       // would be acting on ignorance.
@@ -130,11 +135,11 @@ export class Verifier {
     }
     this.cliErrors = 0
 
-    for (const s of samples) this.evaluate(s, elapsedMs)
+    for (const service of this.services) this.evaluate(byService.get(service)!, elapsedMs)
 
     const hard = this.allFindings().filter((f) => f.severity === 'hard')
     if (hard.length > 0) {
-      return { kind: 'failed', findings: hard, detail: hard.map((f) => `${f.service}: ${f.detail}`).join('; ') }
+      return this.failed(hard)
     }
 
     if ([...this.tracks.values()].every((t) => t.settled)) {
@@ -163,10 +168,15 @@ export class Verifier {
           ? `never came up within ${this.cfg.windowS}s`
           : `still not healthy after ${this.cfg.windowS}s`,
     }))
+    return this.failed(findings)
+  }
+
+  private failed(findings: Finding[]): Verdict {
     return {
       kind: 'failed',
       findings,
       detail: findings.map((f) => `${f.service}: ${f.detail}`).join('; '),
+      containerIds: Object.fromEntries([...this.tracks].flatMap(([s, t]) => (t.firstId ? [[s, t.firstId]] : []))),
     }
   }
 
@@ -178,14 +188,22 @@ export class Verifier {
     if (!t.findings.some((x) => x.code === f.code)) t.findings.push(f)
   }
 
+  private resetReadiness(t: Track): void {
+    t.settled = false
+    t.okStreak = 0
+    t.runningSinceMs = null
+  }
+
   private evaluate(s: Sample, elapsedMs: number): void {
     const t = this.tracks.get(s.obs.service)
     if (!t) return
+    t.settled = false
     const o = s.obs
     const snap = this.snapshot.find((x) => x.service === o.service)
 
     // --- gone -------------------------------------------------------------------
     if (!o.found) {
+      this.resetReadiness(t)
       // Compose may not have created it yet; only a persistent absence is a failure.
       if (elapsedMs > 10_000) {
         this.add(t, { service: o.service, severity: 'hard', code: 'absent', detail: 'no container' })
@@ -193,9 +211,24 @@ export class Verifier {
       return
     }
 
+    // Bind every finding to the container being verified, even if its image is wrong.
+    if (t.firstId === null) t.firstId = o.id
+    else if (o.id && t.firstId !== o.id) {
+      this.add(t, {
+        service: o.service,
+        severity: 'hard',
+        code: 'recreated',
+        detail: 'the container was replaced mid-verify',
+      })
+      return
+    }
+
     // --- did the deploy actually change anything --------------------------------
-    if (!this.imageChecked && s.expectedImageRef && o.imageRef) {
-      this.imageChecked = true
+    if ((s.expectedImageRef && !o.imageRef) || (s.expectedImageId && !o.imageId)) {
+      this.resetReadiness(t)
+      return
+    }
+    if (s.expectedImageRef) {
       if (o.imageRef !== s.expectedImageRef) {
         this.add(t, {
           service: o.service,
@@ -207,18 +240,20 @@ export class Verifier {
       }
     }
 
-    // --- crash detection --------------------------------------------------------
-    if (t.firstId === null) t.firstId = o.id
-    else if (o.id && t.firstId !== o.id) {
+    if (s.expectedImageId && o.imageId !== s.expectedImageId) {
       this.add(t, {
         service: o.service,
         severity: 'hard',
-        code: 'recreated',
-        detail: 'the container was replaced mid-verify',
+        code: 'image-id-mismatch',
+        detail: `running image ID ${o.imageId}, expected original ${s.expectedImageId}`,
       })
       return
     }
+
+    // --- crash detection --------------------------------------------------------
     if (t.baselineRestarts === null) t.baselineRestarts = o.restartCount
+    if (t.lastRestarts !== null && t.lastRestarts !== o.restartCount) this.resetReadiness(t)
+    t.lastRestarts = o.restartCount
     if (o.restartCount - t.baselineRestarts >= this.cfg.crashRestarts) {
       this.add(t, {
         service: o.service,
@@ -231,6 +266,7 @@ export class Verifier {
 
     // --- states -----------------------------------------------------------------
     if (o.state === 'restarting') {
+      this.resetReadiness(t)
       t.restartingStreak++
       if (t.restartingStreak >= 2) {
         this.add(t, { service: o.service, severity: 'hard', code: 'crash-loop', detail: 'restart loop' })
@@ -240,14 +276,6 @@ export class Verifier {
     t.restartingStreak = 0
 
     if (o.state === 'exited') {
-      // A one-shot that finished is a success, not a corpse. The restart policy is what
-      // distinguishes them, which is better than the hard-coded service list this
-      // repository keeps elsewhere.
-      const oneShot = o.restartPolicy === '' || o.restartPolicy === 'no' || o.restartPolicy === 'on-failure'
-      if (o.exitCode === 0 && oneShot) {
-        t.settled = true
-        return
-      }
       this.add(t, {
         service: o.service,
         severity: 'hard',
@@ -258,7 +286,7 @@ export class Verifier {
     }
 
     if (o.state !== 'running') {
-      t.runningSinceMs = null
+      this.resetReadiness(t)
       return
     }
 
@@ -286,16 +314,18 @@ export class Verifier {
       return
     }
     if (o.health === 'starting') {
-      t.okStreak = 0
+      this.resetReadiness(t)
       return
     }
     if (o.health === 'healthy') {
+      t.runningSinceMs = null
       t.okStreak++
       if (t.okStreak >= this.cfg.consecutiveOk) t.settled = true
       return
     }
 
     // health === 'none': it has to stay up to count.
+    t.okStreak = 0
     if (snap?.hadHealthcheck) {
       // It had a healthcheck before and does not now: the new image dropped it. Not a
       // failure, but the verification just got weaker and that is worth saying.
@@ -315,6 +345,7 @@ export interface VerifyIo {
   observe(service: string): Promise<ServiceObservation>
   probe(obs: ServiceObservation): Promise<{ status: number } | { error: string } | undefined>
   expectedImageRef(service: string): string | null
+  expectedImageId?(service: string): string | undefined
   sleep(ms: number): Promise<void>
   now(): number
 }
@@ -344,7 +375,12 @@ export async function runVerify(
         services.map(async (service) => {
           const obs = await io.observe(service)
           const probe = obs.state === 'running' ? await io.probe(obs) : undefined
-          return { obs, probe, expectedImageRef: io.expectedImageRef(service) }
+          return {
+            obs,
+            probe,
+            expectedImageRef: io.expectedImageRef(service),
+            expectedImageId: io.expectedImageId?.(service),
+          }
         }),
       )
     } catch {
@@ -355,7 +391,11 @@ export async function runVerify(
 
     const verdict = v.push(samples, elapsed)
     if (verdict) return verdict
-    if (io.now() >= deadline) return v.timeout()
+    if (io.now() >= deadline) {
+      return samples.length > 0
+        ? v.timeout()
+        : { kind: 'error', detail: 'could not read container state at the end of verification' }
+    }
     await io.sleep(cfg.intervalS * 1000)
   }
 }

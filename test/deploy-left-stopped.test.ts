@@ -338,6 +338,26 @@ test('verified weeks ago is not a licence to start it', () => {
   assert.equal(carriedFor('svc', ['svc'], mine).size, 0, 'a later row, or another stack, says nothing about this one')
 })
 
+test('an older queued job cannot carry past a newer refusal or interrupted recovery', async () => {
+  for (const remediation of ['finished', 'interrupted', 'started']) {
+    db().exec('DELETE FROM deploys')
+    const stack = 'minuspod'
+    insertDeploy({ stack, status: 'failed', snapshot: planJson([stack]) })
+    const older = insertDeploy({ stack, status: 'pending' })
+    assert.ok(carriedFor(stack, [stack], older).has(stack))
+    const newer = insertDeploy({ stack, status: 'failed', snapshot: planJson([stack]) })
+    db()
+      .prepare('UPDATE deploys SET diagnosis = ? WHERE id = ?')
+      .run(JSON.stringify({ remediation, resolution: { refused: true } }), newer)
+
+    assert.equal(carriedFor(stack, [stack], older).size, 0)
+    const io = fakeIo({ [stack]: 'absent' })
+    await runDeployJob(claimJob(older)!, { io })
+    assert.equal(composeCalls(io.calls).length, 0)
+    assert.equal(deployRow(older).status, 'left-stopped')
+  }
+})
+
 // ---------------------------------------------------------------- redeploys
 
 const rolling = {

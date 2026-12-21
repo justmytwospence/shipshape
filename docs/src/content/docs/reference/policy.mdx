@@ -82,7 +82,7 @@ This is what the first save writes: every key the Settings page edits, at its de
 | `deploy.verify_window_s` | integer above 0 | `300` | How long a deploy has to prove itself. It returns the moment every signal is good, so only a bad deploy pays the wait. Settings enforces a minimum of 30. |
 | `deploy.probe` | `auto`, `off` | `auto` | Ask each service over HTTP during verification, on the port its Traefik router declares or `shipshape.probe` names. Any answer below 500 counts. It can only warn, never fail a deploy by itself. |
 | `deploy.soak_s` | integer, 0 or more | `1800` | A second look this long after a deploy passes its window. Only after it does an update read **Verified**. `0` skips it. |
-| `deploy.rollback` | `auto`, `suggest`, `off` | `auto` | What happens when verification fails. `auto` makes exactly one attempt to put the previous version back; `suggest` sends the alert with the commands and changes nothing; `off` never mentions rolling back. |
+| `deploy.rollback` | `auto`, `suggest`, `off` | `auto` | What happens when verification fails or Compose partly applies an image change. `auto` makes at most one recovery attempt, and only when the shipped change is still current and shipshape can prove which containers and original images it would restore. `suggest` reports the failure without reverting or redeploying; `off` disables automatic rollback, not failure alerts. See [Deploy and rollback](/shipshape/concepts/deploy-and-rollback/#rollback). |
 
 ## `security`
 

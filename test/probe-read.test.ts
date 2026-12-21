@@ -8,6 +8,7 @@ import {
   findForeign,
   foreignFrom,
   inspectService,
+  inspectServiceContainers,
   parseInspect,
   primary,
   readInspect,
@@ -110,6 +111,66 @@ test('any running container makes the service running', async () => {
   assert.deepEqual(calls[1], ['inspect', 'a', 'b'], 'every listed container is read, not the first')
 })
 
+const fullId = (char: string) => char.repeat(64)
+const container = (char: string, state: string, labels: Record<string, string> = {}) => ({
+  Id: fullId(char),
+  Name: `/temporary_${char}_app`,
+  State: { Status: state },
+  Config: {
+    Labels: {
+      'com.docker.compose.project': 'p',
+      'com.docker.compose.service': 'app',
+      'com.docker.compose.oneoff': 'False',
+      'com.docker.compose.container-number': '1',
+      'com.docker.compose.project.working_dir': '/srv/p',
+      'com.docker.compose.project.config_files': '/srv/p/compose.yaml,/srv/p/compose.override.yaml',
+      ...labels,
+    },
+  },
+})
+const listed = (...chars: string[]) => ({ exitCode: 0, stdout: chars.map(fullId).join('\n') })
+const inspected = (...entries: ReturnType<typeof container>[]) => ({ exitCode: 0, stdout: JSON.stringify(entries) })
+
+test('strict inventory returns every managed match with full IDs in either order, excluding one-offs', async () => {
+  for (const states of [
+    ['running', 'exited', 'created'],
+    ['created', 'exited', 'running'],
+  ]) {
+    const managed = states.map((state, i) => container(['a', 'b', 'c'][i]!, state))
+    const { exec, calls } = scripted(
+      [listed('a', 'b', 'c', 'd'), listed('d', 'b', 'c', 'a')],
+      [inspected(...managed, container('d', 'running', { 'com.docker.compose.oneoff': 'True' }))],
+    )
+    const got = await inspectServiceContainers('p', 'app', exec)
+    assert.deepEqual(
+      got.map((c) => [c.name, c.observation.id, c.observation.state, c.number, c.workingDir, c.configFiles]),
+      managed.map((c) => [
+        c.Name.slice(1),
+        c.Id,
+        c.State.Status,
+        '1',
+        '/srv/p',
+        '/srv/p/compose.yaml,/srv/p/compose.override.yaml',
+      ]),
+    )
+    assert.ok(calls[0]!.includes('--no-trunc'))
+    assert.deepEqual(calls[1], ['container', 'inspect', ...['a', 'b', 'c', 'd'].map(fullId)])
+  }
+})
+
+test('an unstable listing, broken Docker, or mismatched ownership cannot prove inventory', async () => {
+  const mismatch = inspected(container('a', 'running', { 'com.docker.compose.project': 'other' }))
+  const tests = [
+    scripted([{ exitCode: 1, stdout: '' }], []),
+    scripted([listed('a')], [{ exitCode: 1, stdout: '[]', stderr: 'No such object' }]),
+    scripted([listed('a')], [inspected(container('b', 'running'))]),
+    scripted([listed('a')], [mismatch]),
+    scripted([listed('a'), listed('a', 'b')], [inspected(container('a', 'running'))]),
+  ]
+  for (const { exec } of tests) await assert.rejects(inspectServiceContainers('p', 'app', exec), DockerUnreadable)
+  assert.deepEqual(await inspectServiceContainers('p', 'app', scripted([listed()], []).exec), [])
+})
+
 test('a container from another project in the same directory is an orphan', () => {
   // Compose's own lookup and the project-scoped `ps` both miss a container started under an
   // older project name. Without this, a running orphan would read "left stopped (no container)".
@@ -120,6 +181,7 @@ test('a container from another project in the same directory is an orphan', () =
   ].join('\n')
   assert.equal(foreignFrom(listed, 'bitwarden', 'bitwarden'), 'compose project "bw-old" (bitwarden)')
   assert.equal(foreignFrom('', 'bitwarden', 'bitwarden'), null)
+  assert.equal(foreignFrom('abc\tbw-old\t/srv/homelab/bitwarden\tbitwarden\tTrue', 'bitwarden', 'bitwarden'), null)
   assert.equal(foreignFrom('abc\t\t\tbitwarden', 'bitwarden', 'bitwarden'), null, 'no compose labels is no project')
   assert.equal(foreignFrom('abc\tbw-old\t\tbitwarden', 'homelab', ''), null, 'no working directory is no match')
 })

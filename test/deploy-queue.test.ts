@@ -8,8 +8,16 @@ process.env.DATA_DIR = mkdtempSync(join(tmpdir(), 'shipshape-test-'))
 
 const { getDb } = await import('../src/db/index.ts')
 const { reclaimInterrupted, drainDeployQueue } = await import('../src/deploy/queue.ts')
-const { carriedUpdates, enqueueDeploy, claimJob, dueJobs, hasPendingDeploys, linkDeployUpdates, markUpdates } =
-  await import('../src/deploy/queue.ts')
+const {
+  carriedFor,
+  carriedUpdates,
+  enqueueDeploy,
+  claimJob,
+  dueJobs,
+  hasPendingDeploys,
+  linkDeployUpdates,
+  markUpdates,
+} = await import('../src/deploy/queue.ts')
 
 /**
  * The queue exists for one guarantee: a merge that has been recorded cannot be forgotten.
@@ -44,6 +52,20 @@ function pr(number: number): number {
 }
 
 beforeEach(reset)
+
+test('interrupted automatic remediation is not reclaimed as an ordinary deploy', () => {
+  enqueueDeploy({ prId: pr(19), target: target(), now: new Date().toISOString() })
+  const job = claimJob(dueJobs()[0]!.id)!
+  const db = getDb()
+  db.prepare(`UPDATE deploys SET diagnosis = ? WHERE id = ?`).run(JSON.stringify({ remediation: 'started' }), job.id)
+  assert.equal(reclaimInterrupted(), 1)
+  assert.equal(
+    (db.prepare(`SELECT status FROM deploys WHERE id = ?`).get(job.id) as { status: string }).status,
+    'error',
+  )
+  assert.equal(claimJob(job.id), null)
+  assert.deepEqual(dueJobs(), [])
+})
 
 test('an enqueued deploy survives as pending work', () => {
   enqueueDeploy({ prId: pr(1), target: target(), now: new Date().toISOString() })
@@ -418,9 +440,10 @@ test('an interrupted rollback is never re-run', () => {
   assert.equal(deployRow(deployId).status, 'error')
   assert.equal(
     updateStateOf(updateId),
-    'deploying',
-    'whether the revert landed is unknown, so the update is left as it was',
+    'failed',
+    'unknown Git state must not leave a deploying update or schedule a retry',
   )
+  assert.match(deployRow(deployId).detail ?? '', /Whether the revert was committed/)
   const event = getDb().prepare(`SELECT message FROM events WHERE message LIKE 'rollback of a was interrupted%'`).get()
   assert.ok(event)
 })
@@ -436,5 +459,92 @@ test('a stuck rollback is never re-run', async () => {
   const { deployId, updateId } = inFlight({ stack: 'a', attempts: 1, trigger: 'rollback', startedAgoMs: 3_600_000 })
   await drainDeployQueue()
   assert.equal(deployRow(deployId).status, 'error')
-  assert.equal(updateStateOf(updateId), 'deploying')
+  assert.equal(updateStateOf(updateId), 'failed')
 })
+
+for (const [phase, state, detail] of [
+  ['assessing', 'merged', /revert had not begun/],
+  ['reverting', 'failed', /Whether the revert was committed/],
+  ['reverted', 'failed', /revert was committed, but runtime recovery was not confirmed/],
+] as const) {
+  test(`reclaim reconciles linked updates when recovery stopped while ${phase}`, () => {
+    const sibling = inFlight({ stack: 'b', updateState: 'left-stopped' })
+    const untouched = inFlight({ stack: 'c', updateState: 'verified' })
+    const row = inFlight({ stack: 'a' })
+    const db = getDb()
+    db.prepare(`UPDATE deploys SET status = 'verified' WHERE id IN (?, ?)`).run(sibling.deployId, untouched.deployId)
+    linkDeployUpdates(row.deployId, null, [sibling.updateId])
+    db.prepare(`UPDATE deploys SET diagnosis = ? WHERE id = ?`).run(
+      JSON.stringify({ remediation: 'started', rollback: { state: phase } }),
+      row.deployId,
+    )
+    assert.equal(reclaimInterrupted(), 1)
+    assert.equal(updateStateOf(row.updateId), state)
+    assert.equal(updateStateOf(sibling.updateId), phase === 'reverted' ? 'failed' : 'left-stopped')
+    assert.equal(updateStateOf(untouched.updateId), 'verified')
+    assert.equal(deployRow(row.deployId).status, 'error')
+    assert.match(deployRow(row.deployId).detail ?? '', detail)
+    assert.deepEqual(dueJobs(), [])
+  })
+}
+
+test('a refused or interrupted recovery shadows earlier carry evidence on a later deploy', () => {
+  const first = inFlight({ stack: 'a' })
+  const db = getDb()
+  const second = {
+    deployId: Number(
+      db
+        .prepare(`INSERT INTO deploys (stack, services, strategy, ok, healthy, status, created_at)
+    VALUES ('a', 'svc', 'up', 0, 0, 'failed', datetime('now'))`)
+        .run().lastInsertRowid,
+    ),
+  }
+  const snapshot = JSON.stringify({ v: 1, up: ['svc'], left: [] })
+  db.prepare(`UPDATE deploys SET snapshot = ?, status = 'failed' WHERE id = ?`).run(snapshot, first.deployId)
+  assert.deepEqual([...carriedFor('a', ['svc'], second.deployId)], ['svc'])
+  for (const diagnosis of [
+    { remediation: 'finished', resolution: { refused: true, recovered: false } },
+    { remediation: 'interrupted' },
+    { remediation: 'started' },
+    { commandFailure: { phase: 'up' } },
+  ]) {
+    db.prepare(`UPDATE deploys SET snapshot = ?, status = 'failed', diagnosis = ? WHERE id = ?`).run(
+      snapshot,
+      JSON.stringify(diagnosis),
+      second.deployId,
+    )
+    assert.deepEqual([...carriedFor('a', ['svc'], second.deployId + 1)], [])
+    assert.deepEqual([...carriedFor('a', ['svc'], second.deployId)], [])
+  }
+})
+
+for (const legacy of [false, true]) {
+  test(`a lower-id refusal from a later ${legacy ? 'legacy attempt' : 'recorded plan'} vetoes carry`, () => {
+    const db = getDb()
+    const insert = db.prepare(`INSERT INTO deploys (stack, services, strategy, ok, healthy, status, created_at)
+      VALUES ('a', 'svc', 'up', 0, 0, 'running', '2026-01-01T00:00:00Z')`)
+    const addJob = () => Number(insert.run().lastInsertRowid)
+    const refusal = addJob()
+    const carry = addJob()
+    const retry = addJob()
+    const plan = (at?: string) => JSON.stringify({ v: 1, at, up: ['svc'], left: [] })
+    const setPlan = db.prepare(`UPDATE deploys SET started_at = ?, snapshot = ?, status = 'failed' WHERE id = ?`)
+    setPlan.run('2026-01-01T00:00:00Z', plan('2026-01-01T00:01:00Z'), carry)
+    const start = db.prepare(`UPDATE deploys SET status = 'running', started_at = ? WHERE id = ?`)
+    start.run('2026-01-01T00:02:00Z', refusal)
+    start.run('2026-01-01T00:04:00Z', retry)
+    assert.deepEqual([...carriedFor('a', ['svc'], retry)], ['svc'])
+    assert.deepEqual([...carriedFor('a', ['svc'], refusal)], ['svc'], 'the lower ID does not make this attempt older')
+
+    setPlan.run('2026-01-01T00:02:00Z', plan(legacy ? undefined : '2026-01-01T00:03:00Z'), refusal)
+    db.prepare(`UPDATE deploys SET diagnosis = ? WHERE id = ?`).run(
+      JSON.stringify({ remediation: 'finished', resolution: { refused: true, recovered: false } }),
+      refusal,
+    )
+    assert.deepEqual([...carriedFor('a', ['svc'], retry)], [])
+
+    // Claiming a retry of the row must not make its old plan look new again.
+    start.run('2026-01-01T00:05:00Z', carry)
+    assert.deepEqual([...carriedFor('a', ['svc'], carry)], [])
+  })
+}

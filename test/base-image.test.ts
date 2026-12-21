@@ -278,7 +278,7 @@ writeFileSync(
 )
 writeFileSync(join(live, 'obsidian', 'Dockerfile'), DOCKERFILE)
 const q = { cwd: live, stdio: 'ignore' as const }
-execFileSync('git', ['init', '-q'], q)
+execFileSync('git', ['init', '-q', '-b', 'main'], q)
 execFileSync('git', ['add', '-A'], q)
 execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'fixture'], q)
 writeFileSync(join(live, 'obsidian', 'Dockerfile'), DOCKERFILE.replaceAll(OLD, NEW))

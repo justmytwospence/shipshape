@@ -26,8 +26,14 @@ on the new version and verified. One that is stopped, paused or has no container
 exactly as it was, and its update reads **Left stopped**: the change stands, the compose file
 carries the new version, and compose brings it up on that version the next time anything runs
 it, while `docker start` on the old container would resume the old one. The outcome says
-which. In a group, the running members deploy and the rest are left. If docker cannot be
-asked, the deploy fails loudly before it touches anything.
+which. In a group, the running members deploy and the rest are left. If Docker cannot
+be read, ownership is unclear, or Docker lists more than one managed container for a
+service, the deploy stops without touching any containers. One container is not enough:
+its Compose project and working-directory labels must match this checkout. Before running
+commands, shipshape also checks that Compose itself selects the expected project. The
+inventory check runs again after each pull or build. One-off containers from `docker
+compose run` are not managed containers. Shipshape does not remove duplicates to make a
+deploy proceed.
 
 ## Verify
 
@@ -44,10 +50,15 @@ every signal is good:
   is still a service that is listening. The probe can only warn, never fail a deploy by
   itself, and a probe that cannot connect is not read as a failing service.
 - **A crash watch.** Repeated restarts since the deploy are a crash loop.
-- **The image.** A deploy that changed nothing, because compose reused a container or a pull
-  failed, is not a success.
+- **The image.** Each service must match the image Compose pins for it. Automatic
+  recovery also checks each container's image ID against the one recorded before the
+  deploy: matching a tag alone does not prove the same image came back.
 
-Reaching the deadline with anything unsettled is a failure, not a pass.
+Every member being verified must be running and settled in the same final sample. A
+service that paused, restarted, or disappeared while a sibling was still settling cannot
+pass on its earlier result. A clean exit does not count as running. Reaching the deadline
+with anything unsettled is a failure, not a pass. If Docker could not be read at the end,
+that is reported separately and cannot authorize a rollback.
 
 ## Soak
 
@@ -58,31 +69,78 @@ soaked, because nothing was brought up.
 
 ## Rollback
 
-`deploy.rollback` is `auto` by default. When verification fails on a hard signal, shipshape
-makes **exactly one attempt** to put the previous version back: a revert commit of the merge
-commit (`git revert -m 1`) on your branch, deployed and announced. There is no second try and
-no setting that adds one.
+`deploy.rollback` is `auto` by default. A hard failure during verification or an eligible
+partial Compose failure can trigger **one recovery attempt**: revert the shipped change
+(using the first parent of a merge) on the published branch, then bring the affected services up on the previous
+version. Automatic recovery uses `up --no-deps`, not another removal. It does not bring
+up anything that the original deploy left stopped or any unnamed dependency.
 
-- It happens only **inside the verify window**. After the soak nothing is rolled back on its
-  own: by then a database may have migrated, and undoing that is your call. If a service
-  degrades after the window, you are told, and **Roll back** is one press.
-- Ambiguous evidence downgrades to a suggestion whatever the setting says, and so does a
-  change that carries more than an image line, and a verifier that could not see the
-  containers. In each case you get the alert with the commands instead.
-- `suggest` always sends the alert with the commands and changes nothing; `off` never
-  mentions rolling back.
-- A change you build yourself rebuilds on the old base image.
-- A rollback is never silent. When it worked, it is a quiet card with the reason, the restore
-  point if one was taken, and the rule the change shipped under.
+- After the verify window nothing is rolled back on its own: by then a database may have
+  migrated, and undoing that is your call. If a service degrades after the window, you are
+  told, and **Roll back** is one press.
+- A change that carries more than image pins, or a verifier that could not see the
+  containers, cannot authorize an automatic rollback. `suggest` reports the failure
+  without changing anything; `off` disables automatic rollback without silencing failures.
+  A rollback you ask for can rebuild a service on its old base image.
+- A rollback is never silent. A successful recovery is a quiet card with the reason, the
+  restore point if one was taken, and the rule the change shipped under. If Git was reverted
+  but the previous version did not come back, the update is no longer offered and the
+  deploy still reads **Failed**, not **Rolled back**.
+
+### If a Compose command fails partway through
+
+A nonzero `rm` or `up` does not say which containers changed. Shipshape records the
+container identities before acting and reads them again after the failure. If Compose
+left the originals running unchanged, or failed on a pull or build before touching
+any containers, shipshape reports the failure without reverting. If the Docker client
+timed out, was signaled, or did not report a definite exit, the daemon may still be
+working; shipshape does not attempt automatic recovery or retry.
+
+Recovery requires evidence of a partial change: every member that was meant to come up
+must have been running before the command and must now be either running, restarting,
+or confirmed absent. Duplicate identities, an unreadable Docker daemon, or a surviving
+exited, paused, removing or never-started container stop automatic recovery. Shipshape
+cannot tell whether such a service was independently stopped or whether a replacement
+belongs to this attempt. The incident tells you what Docker showed; it does not tell
+you to remove a container by its name.
+
+### What automatic recovery must prove
+
+Whether a Compose command failed or verification failed, the shipped change must still
+be the latest edit to a clean checkout's Compose file. The prior image pins must match
+what was running before the deploy. For example, if Git pinned `1.166.0` while Docker
+was still running `1.165.0`, a revert would restore the wrong version. Following a
+verification failure, the same containers must still be running. A stopped, missing,
+or replaced container is not permission to start or replace it.
+
+Shipshape checks the containers' Compose project, working directory, and file list
+before acting. Automatic recovery uses the validated prior Compose configuration
+without reading overrides or other Compose inputs at launch. Overrides, includes,
+external service configuration, interpolation, and changes to builds may need a manual
+rollback.
+
+Git restores the prior tag as the desired version. The old tag must still resolve
+locally to the recorded image ID before the revert and again before `up`, but the
+one-use Compose input launches by the immutable ID and verification checks that ID.
+A retag between the check and launch cannot substitute another image. Automatic
+recovery leaves no override file and does not pull or build. A later ordinary Compose
+run uses the tag in Git again. If Git was already reverted but the runtime checks do
+not pass, the deploy still fails.
+
+A refusal or an interrupted recovery does not grant a later deploy permission to start
+an absent or stopped service. Check the affected containers and the checkout before
+trying again.
 
 ## Restarts
 
 shipshape stops by finishing the work in flight for up to eight seconds; give the container
 `stop_grace_period: 15s`. Anything cut off is picked up at the next start:
 
-- A deploy that was interrupted runs again once. Interrupted twice, it is left for you, with
-  its button offered again.
-- An interrupted rollback is **never** retried by itself, because whether its revert landed
-  is unknown. It is reported as an error, and you decide.
+- An ordinary deploy interrupted before a command failure was recorded or recovery began
+  runs again once. Interrupted twice, it is left for you, with its button offered again.
+- An interrupted rollback is **never** retried by itself. Shipshape records when it is
+  about to revert and when Git confirms the revert. The deploy reports what is known
+  without claiming runtime recovery, and linked updates do not stay **Deploying**. If
+  Git may have changed, check the checkout and Docker before deciding what to do.
 - A ship interrupted after it was pushed is recorded and deployed at the next start. One
   interrupted before it was pushed ships again.

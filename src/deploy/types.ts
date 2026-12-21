@@ -1,7 +1,8 @@
 import type { Policy } from '../policy-schema.ts'
-import type { ServiceObservation, ServiceSnapshot } from './probe.ts'
+import type { ContainerIdentity, ServiceObservation, ServiceSnapshot } from './probe.ts'
 import type { Verdict } from './verify.ts'
 import type { LeftService, RecordedPlan } from './runstate.ts'
+import type { ComposeScope } from './compose-scope.ts'
 
 export interface DeployTarget {
   stack: string
@@ -32,12 +33,33 @@ export interface DeployTarget {
  * is running whatever it was" was false in exactly the case that needed the operator out
  * of bed.
  *
- * `inspect` comes before either: docker could not be asked what is there, so the deploy
- * stopped before its first command and nothing on the host was touched. `pull` comes after
+ * `inspect` comes before container mutation: Docker could not establish the inventory, so
+ * the deploy stopped before removing or recreating anything. `pull` comes after
  * the read and before any removal, so a pull that fails has removed nothing, whatever the
  * strategy -- reported as `up` it read as DOWN under rm-first, about a service still running.
  */
 export type DeployPhase = 'refused' | 'inspect' | 'pull' | 'build' | 'rm' | 'up' | 'verify'
+
+export interface DockerResult {
+  exitCode?: number
+  stderr?: unknown
+  timedOut?: boolean
+  signal?: string
+  isTerminated?: boolean
+  isCanceled?: boolean
+}
+
+export type CommandExit =
+  | { kind: 'exited'; code: number }
+  | { kind: 'interrupted'; reason: string; code?: number; signal?: string; timedOut: boolean }
+
+export interface CommandFailureEvidence {
+  phase: 'rm' | 'up'
+  exit: CommandExit
+  before: Record<string, ContainerIdentity[]>
+  after: Record<string, ContainerIdentity[]>
+  unreadable: string[]
+}
 
 /**
  * What a deploy did.
@@ -49,9 +71,8 @@ export type DeployPhase = 'refused' | 'inspect' | 'pull' | 'build' | 'rm' | 'up'
  * was written to `deploys.snapshot` before the first command; a failure carries it only
  * once it exists, which is after the read and the pull. A pull that fails has a plan in
  * memory but nothing recorded, so it carries `up` alone: what it meant to bring up, which
- * is all the alert may name or hand back as a command. A compose `up` that fails carries
- * `after`: each service it meant to bring up, as docker read it once compose had given up
- * (`unknown` when docker could not say).
+ * is all the alert may name or hand back as a command. A nonzero `rm` or `up` carries
+ * full inventory evidence for the recovery decision and `after` states for legacy alerts.
  */
 export type DeployOutcome =
   | {
@@ -73,12 +94,14 @@ export type DeployOutcome =
       plan?: RecordedPlan
       up?: string[]
       after?: { service: string; state: string }[]
+      commandFailure?: CommandFailureEvidence
       /**
        * `orphan` when docker answered and the answer was another project's container. It
        * fails in `inspect` like an unreadable docker, and nothing was touched either way,
-       * but waiting does not fix it: someone has to move that container.
+       * but waiting does not fix it. `ambiguous` means more than one managed container
+       * matched, so the deploy stopped rather than guessing which was the service.
        */
-      cause?: 'orphan'
+      cause?: 'orphan' | 'ambiguous'
       /** The other project's container, by name, for `cause: 'orphan'`. */
       container?: string
     }
@@ -94,15 +117,22 @@ export type DeployOutcome =
 export interface DeployIo {
   /** Strict: throws `DockerUnreadable` rather than reading a failure as no container. */
   observe(project: string, service: string): Promise<ServiceObservation>
+  inventory(project: string, service: string): Promise<ContainerIdentity[]>
   /** A container of this service from another compose project, described; null when none. */
   foreign(project: string, stack: string, service: string): Promise<string | null>
-  exec(args: string[], opts: { cwd: string; timeout: number }): Promise<{ exitCode?: number; stderr?: unknown }>
+  /** Project selected by Compose itself, before we pin it on the mutating command. */
+  effectiveProject(scope: ComposeScope): Promise<string | null>
+  /** ID the local reference currently resolves to, without pulling anything. */
+  localImageId(ref: string): Promise<string | null>
+  exec(args: string[], opts: { cwd: string; timeout: number; compose: ComposeScope }): Promise<DockerResult>
   verify(
     target: DeployTarget,
     project: string,
     snapshot: ServiceSnapshot[],
     policy: Policy,
     pinned: Map<string, string | null>,
+    scope: ComposeScope,
+    expectedIds?: ReadonlyMap<string, string>,
   ): Promise<Verdict>
   peers(stack: string): { service: string; network_mode: string | null }[]
   /** What the compose file pins now, per service of the stack. */

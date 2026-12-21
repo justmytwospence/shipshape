@@ -1,3 +1,4 @@
+import { isAbsolute } from 'node:path'
 import { execa } from 'execa'
 import { loadPolicy } from '../config.ts'
 import type { Policy } from '../policy-schema.ts'
@@ -7,12 +8,14 @@ import {
   findForeign,
   httpProbe,
   inspectService,
+  inspectServiceContainers,
   missing,
+  type ContainerIdentity,
   snapshotOf,
   type ServiceObservation,
   type ServiceSnapshot,
 } from './probe.ts'
-import { projectName, stackPeers, buildableServices } from '../compose/topology.ts'
+import { stackPeers, buildableServices } from '../compose/topology.ts'
 import { scanRepo } from '../compose/scan.ts'
 import { DEFAULT_VERIFY, runVerify, type Verdict } from './verify.ts'
 import { dockerEnvOptions } from '../docker/env.ts'
@@ -21,6 +24,7 @@ import { logEvent } from '../events.ts'
 import { notify, resolveIncident } from '../notify/index.ts'
 import type { DeployTrigger } from './queue.ts'
 import {
+  countsAsRunning,
   leftClause,
   observeSet,
   ownerFrom,
@@ -29,7 +33,23 @@ import {
   type RecordedPlan,
   type RunPlan,
 } from './runstate.ts'
-import type { DeployIo, DeployTarget, DeployOutcome } from './types.ts'
+import type {
+  CommandExit,
+  CommandFailureEvidence,
+  DeployIo,
+  DeployTarget,
+  DeployOutcome,
+  DockerResult,
+} from './types.ts'
+import { commandFailureSummary, dockerExit, matchesRecoveryInventory } from './command-failure.ts'
+import {
+  composePrefix,
+  composeScope,
+  ownsContainer,
+  scopedArgs,
+  type ComposeScope,
+  type BoundComposeScope,
+} from './compose-scope.ts'
 import { pullArgs, buildArgs, removeArgs, composeArgs } from './compose-cmd.ts'
 import { downAfter, nextStep, failureState } from './outcome.ts'
 
@@ -72,10 +92,47 @@ import { downAfter, nextStep, failureState } from './outcome.ts'
 
 export const realIo: DeployIo = {
   observe: (project, service) => inspectService(project, service),
+  inventory: (project, service) => inspectServiceContainers(project, service),
   foreign: (project, stack, service) => findForeign(project, stack, service),
+  effectiveProject: async (scope) => {
+    if (!isAbsolute(scope.cwd)) return null
+    try {
+      const r = await execa('docker', [...composePrefix(scope, false), 'config', '--format', 'json'], {
+        cwd: scope.cwd,
+        input: scope.input,
+        reject: false,
+        timeout: 30_000,
+        ...dockerEnvOptions(),
+      })
+      const exit = dockerExit(r)
+      if (exit.kind !== 'exited' || exit.code !== 0) return null
+      const name: unknown = JSON.parse(r.stdout).name
+      return typeof name === 'string' ? name : null
+    } catch {
+      // Resolved Compose output may contain secrets. Only the project name leaves here.
+      return null
+    }
+  },
+  localImageId: async (ref) => {
+    const r = await execa('docker', ['image', 'inspect', '--format', '{{.Id}}', '--', ref], {
+      reject: false,
+      timeout: 15_000,
+      ...dockerEnvOptions(),
+    })
+    const exit = dockerExit(r)
+    const id = r.stdout.trim()
+    return exit.kind === 'exited' && exit.code === 0 && /^sha256:[a-f0-9]{64}$/.test(id) ? id : null
+  },
   exec: (args, opts) =>
-    execa('docker', args, { cwd: opts.cwd, reject: false, timeout: opts.timeout, ...dockerEnvOptions() }),
-  verify: (target, project, snapshot, policy, pinned) => verifyDeploy(target, project, snapshot, policy, pinned),
+    execa('docker', scopedArgs(args, opts.compose), {
+      cwd: opts.cwd,
+      input: opts.compose.input,
+      reject: false,
+      timeout: opts.timeout,
+      ...dockerEnvOptions(),
+    }),
+  verify: (target, _project, snapshot, policy, pinned, scope, ids) =>
+    verifyDeploy(target, scope, snapshot, policy, pinned, ids),
   peers: (stack) => stackPeers(stack),
   pinned: (stack, policy) => pinnedRefs(stack, policy),
   buildable: (stack, services, policy) => buildableServices(stack, services, policy),
@@ -127,7 +184,14 @@ export async function deploy(
   opts: {
     carried?: ReadonlySet<string>
     record?: (p: RecordedPlan) => void
+    recordFailure?: (phase: CommandFailureEvidence['phase'], exit: CommandExit) => void
     io?: DeployIo
+    recovery?: {
+      scope: BoundComposeScope
+      inventory: Record<string, ContainerIdentity[]>
+      pins: ReadonlyMap<string, string>
+      imageIds: ReadonlyMap<string, string>
+    }
   } = {},
 ): Promise<DeployOutcome> {
   const io = opts.io ?? realIo
@@ -138,23 +202,62 @@ export async function deploy(
   })
   if (refusal) return { ok: false, phase: 'refused', reason: refusal }
 
-  const project = projectName(target.stack)
+  const { recovery } = opts
+  const scope = recovery?.scope ?? composeScope(target.stack)
+  const { project } = scope
   const services = [...new Set(target.services)]
   const ownerOf = ownerFrom(io.peers(target.stack))
-  const pinned = io.pinned(target.stack, policy)
-  const carried = opts.carried ?? new Set<string>()
+  const carried = new Set(opts.carried)
   const started = io.now()
 
   // What is there now, and what that means. It cannot be recovered afterwards -- the
   // container this is about to remove is the only record of it -- and it is the plan, the
   // rollback target and the baseline the restart counter is measured against.
-  const look = async (): Promise<{ seen: Map<string, ServiceObservation>; plan: RunPlan } | DeployFailure> => {
+  const plannedServices = observeSet(services, ownerOf)
+  const inspectedServices = [...new Set([...plannedServices, ...Object.keys(recovery?.inventory ?? {})])]
+  type Read = { seen: Map<string, ServiceObservation>; plan: RunPlan; inventory: Record<string, ContainerIdentity[]> }
+  let preceding: Map<string, ServiceObservation> | undefined
+  const look = async (): Promise<Read | DeployFailure> => {
     try {
-      const names = observeSet(services, ownerOf)
-      const obs = await Promise.all(names.map((s) => io.observe(project, s)))
-      const seen = new Map(names.map((s, n) => [s, obs[n]!]))
+      const entries = await Promise.all(
+        inspectedServices.map(async (s) => [s, await io.inventory(project, s)] as const),
+      )
+      const inventory = Object.fromEntries(entries)
+      for (const [s, containers] of entries) {
+        if (containers.length > 1) {
+          return {
+            ok: false,
+            phase: 'inspect',
+            cause: 'ambiguous',
+            reason: `${s} has multiple managed containers: ${containers.map((c) => `${c.name} (${c.observation.id}, ${c.observation.state})`).join(', ')}`,
+          }
+        }
+        const expected = recovery?.inventory[s]
+        if (recovery && plannedServices.includes(s) && (!expected || !matchesRecoveryInventory(expected, containers))) {
+          return {
+            ok: false,
+            phase: 'inspect',
+            reason: `${s} changed during rollback; recovery did not touch any container`,
+          }
+        }
+        const wrong = containers.find((c) => !ownsContainer(scope, s, c))
+        if (wrong) {
+          return {
+            ok: false,
+            phase: 'inspect',
+            cause: 'ambiguous',
+            reason: `${s} has a container (${wrong.name}) whose Compose project, working directory or config files do not match ${project} in ${scope.workingDir}`,
+          }
+        }
+      }
+      const seen = new Map(entries.map(([s, containers]) => [s, containers[0]?.observation ?? missing(s)]))
       for (const s of services) {
-        if (seen.get(s)?.found) continue
+        const o = seen.get(s)!
+        const previous = preceding?.get(s)
+        // A long pull/build is not permission to carry a newly stopped service back up.
+        if (previous && (countsAsRunning(previous.state) || previous.id !== o.id || previous.state !== o.state))
+          carried.delete(s)
+        if (o.found) continue
         // No container under this project is only "no container" if no other project is
         // holding one from the same directory. A running orphan would otherwise read as
         // left stopped, which is false in the one way that matters.
@@ -171,7 +274,16 @@ export async function deploy(
           }
         }
       }
-      return { seen, plan: planRun({ services, seen, ownerOf, carried }) }
+      preceding = seen
+      const plan = planRun({ services, seen, ownerOf, carried })
+      if (recovery && plan.up.length !== services.length) {
+        return {
+          ok: false,
+          phase: 'inspect',
+          reason: 'not all original services can be restored without starting a stopped service or dependency',
+        }
+      }
+      return { seen, plan, inventory }
     } catch (err) {
       if (!(err instanceof DockerUnreadable)) throw err
       // A docker that cannot say what is there cannot say whether it is running, and
@@ -181,52 +293,68 @@ export async function deploy(
     }
   }
 
+  const checkProject = async (): Promise<DeployFailure | null> => {
+    // For a bound recovery the no-override config was checked before the revert,
+    // and the exact bytes and -p/--project-directory are passed to Compose on launch.
+    if (recovery || (project && (await io.effectiveProject(scope)) === project)) return null
+    return {
+      ok: false,
+      phase: 'inspect',
+      cause: 'ambiguous',
+      reason: `the effective Compose project could not be confirmed as ${project} in ${scope.workingDir}`,
+    }
+  }
   let read = await look()
   if ('ok' in read) return read
-
-  if (target.pull && read.plan.up.length > 0) {
-    // Only what will come up is pulled: a dormant service costs no Docker Hub pull. Then
-    // look again, because the pull is the long wait on this path -- anything that stopped
-    // during it drops out, and anything that started is pulled once more before it is
-    // brought up.
-    const pulled = new Set<string>()
-    const pull = async (names: string[], meant: string[]): Promise<DeployFailure | null> => {
-      const pu = pullArgs({ ...target, services: names })
-      const p = await io.exec(pu.args, { cwd: pu.cwd, timeout: 600_000 })
-      if ((p.exitCode ?? 1) !== 0) {
-        return { ok: false, phase: 'pull', reason: 'could not pull the new image', stderr: tail(p.stderr), up: meant }
-      }
-      for (const s of names) pulled.add(s)
-      return null
+  if (read.plan.up.length) {
+    const wrongProject = await checkProject()
+    if (wrongProject) return wrongProject
+    if (recovery) {
+      const mismatch = await recoveryImageMismatch(io, recovery.pins, recovery.imageIds)
+      if (mismatch) return { ok: false, phase: 'refused', reason: mismatch }
     }
-    const first = await pull(read.plan.up, read.plan.up)
-    if (first) return first
+    // Config evaluation and image inspection can take time. Read containers last.
     read = await look()
     if ('ok' in read) return read
-    const extra = read.plan.up.filter((s) => !pulled.has(s))
-    if (extra.length > 0) {
-      const again = await pull(extra, read.plan.up)
-      if (again) return again
-    }
   }
-  const { seen, plan } = read
 
-  // A fork is built before anything is recorded or removed: the build reaches no
-  // container, so a failure here leaves the host exactly as it was, and the old image
-  // name is untouched for whatever runs next. Only the running subset is built -- a
-  // service left stopped builds on the day it is brought up.
-  const build = buildArgs({ ...target, services: plan.up })
-  if (build) {
-    const b = await io.exec(build.args, { cwd: build.cwd, timeout: 1_800_000 })
-    if ((b.exitCode ?? 1) !== 0) {
-      return { ok: false, phase: 'build', reason: 'could not build the image', stderr: tail(b.stderr), up: plan.up }
+  // Pull and build only what is running. After every wait, check ownership and plan
+  // again, including after a second pull or build for a newly running member. Each
+  // preparation is done at most once per service, so changes cannot keep this looping.
+  const pulled = new Set<string>()
+  const built = new Set<string>()
+  for (;;) {
+    const { up } = read.plan
+    const toPull = target.pull ? up.filter((s) => !pulled.has(s)) : []
+    const toBuild = up.filter((s) => !built.has(s) && target.build?.includes(s))
+    const pull = toPull.length > 0 ? pullArgs({ ...target, services: toPull }) : null
+    const build = pull ? null : buildArgs({ ...target, services: toBuild })
+    const prep = pull ?? build
+    if (!prep) break
+    const r = await io.exec(prep.args, { cwd: prep.cwd, timeout: pull ? 600_000 : 1_800_000, compose: scope })
+    const exit = dockerExit(r)
+    if (exit.kind !== 'exited' || exit.code !== 0) {
+      return {
+        ok: false,
+        phase: pull ? 'pull' : 'build',
+        reason: pull ? 'could not pull the new image' : 'could not build the image',
+        stderr: tail(r.stderr),
+        up,
+      }
     }
+    for (const s of pull ? toPull : toBuild) (pull ? pulled : built).add(s)
+    read = await look()
+    if ('ok' in read) return read
   }
+  const { seen, plan, inventory } = read
+  const pinned = recovery ? new Map(recovery.pins) : io.pinned(target.stack, policy)
 
   const recorded: RecordedPlan = {
     v: 1,
     at: new Date(io.now()).toISOString(),
     seen: services.map((s) => snapshotOf(seen.get(s) ?? missing(s))),
+    inventory,
+    pins: Object.fromEntries(pinned),
     ...plan,
   }
   opts.record?.(recorded)
@@ -253,37 +381,94 @@ export async function deploy(
   // explicitly, under --no-deps, so nothing left stopped is reached through the graph.
   const upTarget: DeployTarget = { ...target, services: plan.up }
 
-  if (target.strategy === 'rm-first') {
-    const rm = removeArgs(upTarget)
-    const r = await io.exec(rm.args, { cwd: rm.cwd, timeout: 120_000 })
-    if ((r.exitCode ?? 1) !== 0) {
-      return {
-        ok: false,
-        phase: 'rm',
-        reason: 'could not remove the old container',
-        stderr: tail(r.stderr),
-        plan: recorded,
-      }
-    }
-  }
-
-  const up = composeArgs(upTarget)
-  const r = await io.exec(up.args, { cwd: up.cwd, timeout: 600_000 })
-  if ((r.exitCode ?? 1) !== 0) {
-    // Compose may already have destroyed the old container before it failed (see
-    // `downAfter`), so what is there now is read rather than assumed. A read that fails is
-    // only `unknown`: this is the path to an alert, and the alert goes out regardless.
-    const after = await Promise.all(
-      plan.up.map(async (s) => {
+  const readMutationInventory = () =>
+    Promise.all(
+      inspectedServices.map(async (s) => {
         try {
-          return { service: s, state: (await io.observe(project, s)).state }
+          const containers = await io.inventory(project, s)
+          const foreign = containers.length === 0 && plan.up.includes(s) && (await io.foreign(project, target.stack, s))
+          return { s, containers, uncertain: !!foreign || containers.some((c) => !ownsContainer(scope, s, c)) }
         } catch {
-          return { service: s, state: 'unknown' }
+          return { s, containers: undefined, uncertain: true }
         }
       }),
     )
-    return { ok: false, phase: 'up', reason: 'compose failed', stderr: tail(r.stderr), plan: recorded, after }
+
+  // Inventory (including left services and namespace owners) is the evidence. The
+  // state-only array is retained for alert compatibility, never used to infer identity.
+  const commandFailed = async (
+    phase: CommandFailureEvidence['phase'],
+    result: DockerResult,
+    blocked?: { reason: string; readings: Awaited<ReturnType<typeof readMutationInventory>> },
+  ): Promise<DeployFailure> => {
+    const exit = dockerExit(result)
+    opts.recordFailure?.(phase, exit)
+    const readings = blocked?.readings ?? (await readMutationInventory())
+    return {
+      ok: false,
+      phase,
+      reason:
+        blocked?.reason ??
+        (exit.kind === 'interrupted'
+          ? `${exit.reason} during Compose ${phase}; the daemon may still be working`
+          : phase === 'rm'
+            ? 'could not remove the old container'
+            : 'compose failed'),
+      stderr: tail(result.stderr),
+      plan: recorded,
+      after: plan.up.map((s) => {
+        const reading = readings.find((r) => r.s === s)!
+        const containers = reading.containers
+        return {
+          service: s,
+          state:
+            reading.uncertain || !containers || containers.length > 1
+              ? 'unknown'
+              : (containers[0]?.observation.state ?? 'absent'),
+        }
+      }),
+      commandFailure: {
+        phase,
+        exit,
+        before: inventory,
+        after: Object.fromEntries(
+          readings.flatMap(({ s, containers }) => (containers ? [[s, containers] as const] : [])),
+        ),
+        unreadable: readings.filter((r) => r.uncertain).map((r) => r.s),
+      },
+    }
   }
+
+  const mutate = async (phase: CommandFailureEvidence['phase'], args: string[], timeout: number) => {
+    let result: DockerResult
+    try {
+      result = await io.exec(args, { cwd: scope.cwd, timeout, compose: scope })
+    } catch (err) {
+      // A thrown execution is no proof the daemon did not accept the request.
+      result = { stderr: (err as Error).message }
+    }
+    const exit = dockerExit(result)
+    if (exit.kind !== 'exited' || exit.code !== 0) return commandFailed(phase, result)
+    if (phase === 'rm') {
+      // Removal can take time; don't let the subsequent up reach a container
+      // that appeared under this project/service from a different config.
+      const readings = await readMutationInventory()
+      const wrong = readings.find((r) => r.uncertain || (r.containers?.length ?? 0) > 1)
+      if (wrong)
+        return commandFailed(phase, result, {
+          reason: `${wrong.s}'s Compose ownership could not be confirmed after removal; up was not attempted`,
+          readings,
+        })
+    }
+    return null
+  }
+  if (target.strategy === 'rm-first') {
+    const failure = await mutate('rm', removeArgs(upTarget).args, 120_000)
+    if (failure) return failure
+  }
+
+  const failure = await mutate('up', composeArgs(upTarget).args, 600_000)
+  if (failure) return failure
 
   const verdict = await io.verify(
     upTarget,
@@ -291,6 +476,8 @@ export async function deploy(
     recorded.seen.filter((s) => plan.up.includes(s.service)),
     policy,
     pinned,
+    scope,
+    recovery?.imageIds,
   )
   const secs = Math.round((io.now() - started) / 1000)
   const names = plan.up.join(', ')
@@ -364,13 +551,31 @@ function pinnedRefs(stack: string, policy: Policy): Map<string, string | null> {
   return pinned
 }
 
+export async function recoveryImageMismatch(
+  io: DeployIo,
+  pins: ReadonlyMap<string, string>,
+  ids: ReadonlyMap<string, string>,
+): Promise<string | null> {
+  for (const [service, ref] of pins) {
+    const original = ids.get(service)
+    const local = await io.localImageId(ref).catch(() => null)
+    if (!original || original !== local) {
+      return `${service}: local image ${ref} does not resolve to the original image ID (${original ?? 'unknown'}; now ${local ?? 'unavailable'})`
+    }
+    if ((await io.localImageId(original).catch(() => null)) !== original)
+      return `${service}: the original image ID (${original}) is not available by ID locally`
+  }
+  return null
+}
+
 /** Wire the pure verifier to the real docker, and to this service's declared probe port. */
 async function verifyDeploy(
   target: DeployTarget,
-  project: string,
+  scope: ComposeScope,
   snapshot: ServiceSnapshot[],
   policy: Policy,
   pinned: Map<string, string | null>,
+  expectedIds?: ReadonlyMap<string, string>,
 ): Promise<Verdict> {
   const db = getDb()
   const meta = new Map(
@@ -390,18 +595,24 @@ async function verifyDeploy(
     snapshot,
     { ...DEFAULT_VERIFY, windowS: policy.deploy.verify_window_s },
     {
-      observe: (service) => inspectService(project, service),
+      observe: async (service) => {
+        const containers = await inspectServiceContainers(scope.project, service)
+        if (containers.length > 1 || containers.some((c) => !ownsContainer(scope, service, c)))
+          throw new DockerUnreadable(`ambiguous Compose ownership for ${service}`)
+        return containers[0]?.observation ?? missing(service)
+      },
       probe: async (obs) => {
         if (policy.deploy.probe !== 'auto') return undefined
         const port = meta.get(obs.service)?.probe_port
         if (!port) return undefined
         // The traefik network is where every routed service is reachable; fall back to
         // whatever address it has if this one is not on it.
-        const ip = obs.ips['traefik'] ?? Object.values(obs.ips)[0]
+        const ip = obs.ips.traefik ?? Object.values(obs.ips)[0]
         if (!ip) return undefined
         return httpProbe(ip, port)
       },
-      expectedImageRef,
+      expectedImageRef: (service) => (expectedIds?.has(service) ? null : expectedImageRef(service)),
+      expectedImageId: (service) => expectedIds?.get(service),
       sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
       now: () => Date.now(),
     },
@@ -426,6 +637,8 @@ export async function deployChange(
     io?: DeployIo
     /** Who asked, so the alert names the button this update offers. */
     trigger?: DeployTrigger
+    /** Keep ownership of failed rows and their one final alert with the queue. */
+    deferFailure?: boolean
   } = {},
 ): Promise<DeployOutcome> {
   // Which of these are built from source is read from the file now rather than carried on
@@ -438,6 +651,21 @@ export async function deployChange(
   const outcome = await deploy(target, {
     carried: opts.carried,
     io: opts.io,
+    recordFailure:
+      opts.deferFailure && deployId !== undefined
+        ? (phase, exit) => {
+            getDb()
+              .prepare(`UPDATE deploys SET diagnosis = ? WHERE id = ?`)
+              .run(
+                JSON.stringify({
+                  remediation: 'started',
+                  rollback: { state: 'assessing' },
+                  commandExit: { phase, exit },
+                }),
+                deployId,
+              )
+          }
+        : undefined,
     // Written before the first command rather than with the result, because the reader
     // that needs it most is the one that runs after this process did not finish: a
     // reclaimed attempt, or the next deploy of a service this one left down.
@@ -450,6 +678,8 @@ export async function deployChange(
   })
   const now = new Date().toISOString()
   const detail = outcome.ok ? outcome.detail : `${outcome.reason}${outcome.stderr ? `\n${outcome.stderr}` : ''}`
+  const finalFailure =
+    opts.deferFailure && deployId !== undefined && (!outcome.ok || (!outcome.healthy && outcome.up.length > 0))
   // Nothing brought up is its own status, not `deployed`: nothing is soaking, and nothing
   // is verified. `healthy` stays 0 for it, which is what keeps it from ever being carried.
   const status = !outcome.ok
@@ -466,8 +696,8 @@ export async function deployChange(
     getDb()
       .prepare(
         `INSERT INTO deploys (stack, services, strategy, ok, healthy, detail,
-                              status, started_at, finished_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                              status, started_at, finished_at, created_at, diagnosis)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         target.stack,
@@ -480,6 +710,23 @@ export async function deployChange(
         now,
         now,
         now,
+        !outcome.ok && outcome.commandFailure ? JSON.stringify({ commandFailure: outcome.commandFailure }) : null,
+      )
+  } else if (finalFailure) {
+    // A process that stops after a failed command or an unsuccessful verification
+    // must not return to generic retry, even when the evidence is too weak to revert.
+    const evidence = !outcome.ok ? outcome.commandFailure : undefined
+    const remediation = evidence || (outcome.ok && outcome.up.length > 0)
+    getDb()
+      .prepare(`UPDATE deploys SET detail = ?, diagnosis = ? WHERE id = ?`)
+      .run(
+        detail,
+        JSON.stringify({
+          commandFailure: evidence,
+          remediation: remediation ? 'started' : undefined,
+          rollback: remediation ? { state: 'assessing' } : undefined,
+        }),
+        deployId,
       )
   } else {
     getDb()
@@ -498,21 +745,8 @@ export async function deployChange(
       message: `deploy of ${target.stack} failed after the change shipped`,
       detail: `${outcome.reason}${outcome.stderr ? `\n${outcome.stderr}` : ''}`,
     })
-    const down = downAfter(outcome, target.strategy)
-    // Once there is a plan, the failure is about the services it meant to bring up: the
-    // ones it left were never touched, and a pasted command that named them would start
-    // exactly what the deploy declined to. A failed pull has that plan in memory only.
-    const meant = outcome.plan?.up ?? outcome.up ?? target.services
-    const named = meant.length ? meant : target.services
-    const next = nextStep(outcome, { ...target, services: meant }, opts.trigger)
-    await notify({
-      eventClass: 'broken',
-      key: `shipshape:deploy:${target.stack}`,
-      title: down ? `shipshape: ${target.stack} is DOWN — deploy failed` : `shipshape: deploy failed — ${target.stack}`,
-      body: `The change shipped but ${named.join(', ')} did not deploy.\n\n${outcome.reason}\n\n${failureState(outcome, target.strategy)}\n\n${next}`,
-      priority: down ? 5 : 4,
-      tags: ['rotating_light'],
-    })
+    if (finalFailure) return outcome
+    await announceDeployFailure(target, outcome, opts.trigger)
     return outcome
   }
 
@@ -545,15 +779,8 @@ export async function deployChange(
     // priority 5 with "roll back by hand" moments before shipshape did it, and undid
     // handleFailure's deliberate priority 4 for a lab that put itself back. A blind
     // verifier (`error`) never reaches handleFailure, so this is its only alert.
-    if (outcome.verdict?.kind === 'failed') return outcome
-    await notify({
-      eventClass: 'broken',
-      key: `shipshape:deploy:${target.stack}`,
-      title: `shipshape: ${target.stack} unhealthy after deploy`,
-      body: `${target.stack}: ${outcome.detail}\n\nThe new image is running and failing. Roll back with git revert and redeploy if it does not recover.`,
-      priority: 5,
-      tags: ['rotating_light'],
-    })
+    if (finalFailure) return outcome
+    await announceDeployFailure(target, outcome, opts.trigger)
     return outcome
   }
 
@@ -567,4 +794,32 @@ export async function deployChange(
   // A verified deploy is the stack's recovery: close whatever an earlier one left open.
   await resolveIncident(`shipshape:deploy:${target.stack}`)
   return outcome
+}
+
+/** Direct deploys send this themselves; the queue sends it only after finishing its row. */
+export async function announceDeployFailure(
+  target: DeployTarget,
+  outcome: DeployOutcome,
+  trigger?: DeployTrigger,
+): Promise<void> {
+  const common = { key: `shipshape:deploy:${target.stack}`, tags: ['rotating_light'], eventClass: 'broken' as const }
+  if (outcome.ok) {
+    await notify({
+      ...common,
+      title: `shipshape: ${target.stack} unhealthy after deploy`,
+      body: `${target.stack}: ${outcome.detail}\n\nCheck the running containers before retrying or rolling back.`,
+      priority: 5,
+    })
+    return
+  }
+  const down = downAfter(outcome, target.strategy)
+  const meant = outcome.plan?.up ?? outcome.up ?? target.services
+  const next = nextStep(outcome, { ...target, services: meant }, trigger)
+  const evidence = outcome.commandFailure ? `\n\n${commandFailureSummary(outcome.commandFailure, meant)}` : ''
+  await notify({
+    ...common,
+    title: down ? `shipshape: ${target.stack} is DOWN — deploy failed` : `shipshape: deploy failed — ${target.stack}`,
+    body: `The change shipped but ${(meant.length ? meant : target.services).join(', ')} did not deploy.\n\n${outcome.reason}\n\n${failureState(outcome, target.strategy)}${evidence}\n\n${next}`,
+    priority: down ? 5 : 4,
+  })
 }

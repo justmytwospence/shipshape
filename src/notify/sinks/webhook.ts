@@ -18,11 +18,60 @@ import { userAgent } from '../../version.ts'
  */
 
 type WebhookSink = Extract<Sink, { type: 'webhook' }>
+type Endpoint = { url: string; token: string | null }
+type Release = () => void
+type Waiter = (release: Release) => void
+
+const ATTEMPT_TIMEOUT_MS = 60_000
+const DRAIN_BUDGET_MS = 65_000
+const endpointQueues = new Map<string, Set<Waiter>>()
+
+/** Hand the endpoint to waiters in arrival order; a drain can leave the queue without taking the lock. */
+function acquireEndpoint(url: string, waitUntil?: number): Promise<Release | undefined> {
+  const queue = endpointQueues.get(url)
+  if (!queue) {
+    const waiters = new Set<Waiter>()
+    endpointQueues.set(url, waiters)
+    const release = () => {
+      const next = waiters.values().next().value
+      if (next) {
+        waiters.delete(next)
+        next(release)
+      } else endpointQueues.delete(url)
+    }
+    return Promise.resolve(release)
+  }
+  return new Promise((resolve) => {
+    const ready: Waiter = (release) => {
+      clearTimeout(timer)
+      resolve(release)
+    }
+    const timer =
+      waitUntil === undefined
+        ? undefined
+        : setTimeout(
+            () => {
+              queue.delete(ready)
+              resolve(undefined)
+            },
+            Math.ceil(waitUntil - performance.now()),
+          )
+    queue.add(ready)
+  })
+}
+
+async function serialized<T>(url: string, fn: () => Promise<T>, waitUntil?: number): Promise<T | undefined> {
+  const release = await acquireEndpoint(url, waitUntil)
+  if (!release) return
+  try {
+    return await fn()
+  } finally {
+    release()
+  }
+}
 
 /** Where to post, and the bearer if one is set. A token is optional: unset, no Authorization header is sent. */
-export function endpointOf(
-  sink: Pick<WebhookSink, 'url_env' | 'token_env'>,
-): { url: string; token: string | null } | null {
+export function endpointOf(sink: Pick<WebhookSink, 'url_env' | 'token_env'>): Endpoint | null {
   const url = process.env[sink.url_env] ?? ''
   const token = process.env[sink.token_env] ?? ''
   return url ? { url, token: token || null } : null
@@ -78,21 +127,29 @@ export async function sendIncident(sink: WebhookSink, opts: Message): Promise<vo
           actions: opts.actions ?? deployActions(opts.key),
         }
   const slot = opts.key ?? `~event:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`
+  const pending = JSON.stringify(payload)
   db.prepare(
     `INSERT INTO incidents (key, open, pending, attempts, updated_at) VALUES (?, ?, ?, 0, ?)
      ON CONFLICT(key) DO UPDATE SET open = excluded.open, pending = excluded.pending,
        attempts = 0, updated_at = excluded.updated_at`,
-  ).run(slot, status === 'firing' ? 1 : 0, JSON.stringify(payload), new Date().toISOString())
-  await deliver(sink, slot, payload)
+  ).run(slot, status === 'firing' ? 1 : 0, pending, new Date().toISOString())
+  await serialized(ep.url, () => deliver(ep, slot, { immediatePayload: pending }))
 }
 
 async function deliver(
-  sink: Pick<WebhookSink, 'url_env' | 'token_env'>,
+  ep: Endpoint,
   slot: string,
-  payload: Payload,
-): Promise<boolean> {
-  const ep = endpointOf(sink)
-  if (!ep) return false
+  attempt: { immediatePayload: string } | { latestStart: number },
+): Promise<boolean | null> {
+  const row = getDb().prepare(`SELECT pending, attempts FROM incidents WHERE key = ?`).get(slot) as
+    | { pending: string | null; attempts: number }
+    | undefined
+  // Skip superseded callbacks. If another callback or drain tried these same bytes and
+  // failed, leave them for the next tick rather than repeatedly sending them from the queue.
+  if (!row?.pending) return null
+  if ('immediatePayload' in attempt && (row.pending !== attempt.immediatePayload || row.attempts > 0)) return null
+  if ('latestStart' in attempt && performance.now() > attempt.latestStart) return null
+  const { pending } = row
   try {
     const res = await fetch(ep.url, {
       method: 'POST',
@@ -101,19 +158,18 @@ async function deliver(
         'user-agent': userAgent(),
         ...(ep.token ? { authorization: `Bearer ${ep.token}` } : {}),
       },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(10_000),
+      body: pending,
+      signal: AbortSignal.timeout(ATTEMPT_TIMEOUT_MS),
     })
     if (!res.ok) throw new Error(`${res.status} ${await res.text().catch(() => '')}`.slice(0, 200))
     const db = getDb()
-    if (slot.startsWith('~event:')) db.prepare(`DELETE FROM incidents WHERE key = ?`).run(slot)
-    else
-      db.prepare(`UPDATE incidents SET pending = NULL WHERE key = ? AND pending = ?`).run(slot, JSON.stringify(payload))
+    if (slot.startsWith('~event:')) db.prepare(`DELETE FROM incidents WHERE key = ? AND pending = ?`).run(slot, pending)
+    else db.prepare(`UPDATE incidents SET pending = NULL WHERE key = ? AND pending = ?`).run(slot, pending)
     return true
   } catch (err) {
     // A missed notification must never break the operation that triggered it. It stays
     // pending and the next tick tries again.
-    getDb().prepare(`UPDATE incidents SET attempts = attempts + 1 WHERE key = ?`).run(slot)
+    getDb().prepare(`UPDATE incidents SET attempts = attempts + 1 WHERE key = ? AND pending = ?`).run(slot, pending)
     logEvent({
       level: 'warn',
       kind: 'system',
@@ -126,18 +182,33 @@ async function deliver(
 
 /** Hand over whatever earlier sends could not. Called once per loop tick. */
 export async function retryPendingIncidents(sink: Pick<WebhookSink, 'url_env' | 'token_env'>): Promise<number> {
-  if (!endpointOf(sink)) return 0
-  const db = getDb()
-  // Give up on a one-shot event after a day of failures; a keyed state is kept until it
-  // goes through, because the latest state of a condition is still true.
-  db.prepare(`DELETE FROM incidents WHERE key LIKE '~event:%' AND attempts > 1440`).run()
-  const rows = db
-    .prepare(`SELECT key, pending FROM incidents WHERE pending IS NOT NULL ORDER BY updated_at LIMIT 20`)
-    .all() as { key: string; pending: string }[]
-  let sent = 0
-  for (const r of rows) {
-    if (!(await deliver(sink, r.key, JSON.parse(r.pending) as Payload))) break
-    sent++
-  }
-  return sent
+  const ep = endpointOf(sink)
+  if (!ep) return 0
+  const latestStart = performance.now() + DRAIN_BUDGET_MS - ATTEMPT_TIMEOUT_MS
+  const sent = await serialized(
+    ep.url,
+    async () => {
+      // The lock may have been handed over before the timer had a chance to run.
+      if (performance.now() > latestStart) return 0
+      const db = getDb()
+      // Give up on a one-shot event after a day of failures; a keyed state is kept until it
+      // goes through, because the latest state of a condition is still true.
+      db.prepare(`DELETE FROM incidents WHERE key LIKE '~event:%' AND attempts > 1440`).run()
+      const rows = db
+        .prepare(`SELECT key FROM incidents WHERE pending IS NOT NULL ORDER BY updated_at LIMIT 20`)
+        .all() as {
+        key: string
+      }[]
+      let count = 0
+      for (const { key } of rows) {
+        if (performance.now() > latestStart) break
+        const result = await deliver(ep, key, { latestStart })
+        if (result === false) break
+        if (result === true) count++
+      }
+      return count
+    },
+    latestStart,
+  )
+  return sent ?? 0
 }

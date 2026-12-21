@@ -131,7 +131,7 @@ out to whatever services it is set up for. `type: apprise`. Priority 1 to 3 is s
 ## Webhook payload
 
 shipshape sends `POST <url>` with `content-type: application/json`, an `authorization:
-Bearer <token>` header when a token is set, and a ten-second timeout. Any answer that is not
+Bearer <token>` header when a token is set, and a 60-second timeout. Any answer that is not
 2xx is a failure.
 
 A condition that fires, or a one-off event:
@@ -168,9 +168,13 @@ A resolve is sent only for a key this instance opened.
 
 Delivery is at least once. A message that could not be handed over is kept in the database
 and retried on every loop tick, oldest first and at most 20 a tick, stopping at the first
-failure; the latest state of each key wins. A one-off event is dropped after 1440 failed
-attempts, and a keyed state is kept until it goes through. The other sinks do not retry: a
-failed send is logged and the next fire of the condition tries again.
+failure. The latest state of each key wins: queued updates skip older states, and an
+already attempted payload is left for the next drain rather than resent by another queued
+update. Immediate sends and retries to the same endpoint are serialized. Each drain has a
+65-second wall-clock budget, including time waiting for another send. It stops waiting
+once there is no longer time for a full 60-second attempt. A one-off event is dropped
+after 1440 failed attempts, and a keyed state is kept until it goes through. The other
+sinks do not retry: a failed send is logged and the next fire of the condition tries again.
 
 Two webhook sinks share one retry table, so their pending state collides. Use one webhook
 sink.

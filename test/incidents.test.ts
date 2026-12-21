@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { setImmediate } from 'node:timers/promises'
 
 /**
  * The incident channel: keyed messages to a webhook receiver, resolved
@@ -95,4 +96,167 @@ test('a send the router cannot take is retried on the next tick, latest state wi
   assert.equal(await retryPendingIncidents(), 1)
   assert.deepEqual(wire, [{ key: 'shipshape:budget', source: 'shipshape', status: 'resolved' }])
   assert.equal(await retryPendingIncidents(), 0)
+})
+
+test('a webhook can succeed after ten seconds and times out at sixty', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 })
+  t.mock.method(AbortSignal, 'timeout', (ms: number) => {
+    assert.equal(ms, 60_000)
+    const controller = new AbortController()
+    setTimeout(() => controller.abort(), ms)
+    return controller.signal
+  })
+  let finish!: (response: Response) => void
+  t.mock.method(
+    globalThis,
+    'fetch',
+    ((_url: unknown, init: RequestInit) =>
+      new Promise<Response>((resolve, reject) => {
+        finish = resolve
+        init.signal!.addEventListener('abort', () => reject(new Error('timeout')))
+      })) as typeof fetch,
+  )
+  const slow = notify({ key: 'slow', title: 'slow', body: 'x' })
+  await Promise.resolve()
+  t.mock.timers.tick(10_001)
+  finish(new Response('ok'))
+  await slow
+  assert.equal(
+    (getDb().prepare('SELECT pending FROM incidents WHERE key = ?').get('slow') as { pending: string | null }).pending,
+    null,
+  )
+  const hung = notify({ key: 'hung', title: 'hung', body: 'x' })
+  await Promise.resolve()
+  t.mock.timers.tick(59_999)
+  assert.equal(
+    (getDb().prepare('SELECT attempts FROM incidents WHERE key = ?').get('hung') as { attempts: number }).attempts,
+    0,
+  )
+  t.mock.timers.tick(1)
+  await hung
+  assert.equal(
+    (getDb().prepare('SELECT attempts FROM incidents WHERE key = ?').get('hung') as { attempts: number }).attempts,
+    1,
+  )
+})
+
+test('a drain stops when another full attempt no longer fits', async (t) => {
+  up = false
+  await notify({ key: 'one', title: 'one', body: 'x' })
+  await notify({ key: 'two', title: 'two', body: 'x' })
+  let now = 0
+  t.mock.method(performance, 'now', () => now)
+  let calls = 0
+  t.mock.method(globalThis, 'fetch', (async () => {
+    calls++
+    now += 5_001
+    return new Response('ok')
+  }) as typeof fetch)
+  assert.equal(await retryPendingIncidents(), 1)
+  assert.equal(calls, 1)
+  assert.equal(
+    (getDb().prepare('SELECT COUNT(*) c FROM incidents WHERE pending IS NOT NULL').get() as { c: number }).c,
+    1,
+  )
+})
+
+test('a drain gives up waiting when a full attempt no longer fits and does not block later sends', async (t) => {
+  up = false
+  await notify({ key: 'pending', title: 'pending', body: 'x' })
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 })
+  t.mock.method(performance, 'now', () => Date.now())
+  let finish!: (response: Response) => void
+  const held = new Promise<Response>((resolve) => {
+    finish = resolve
+  })
+  const keys: string[] = []
+  t.mock.method(globalThis, 'fetch', ((_url: unknown, init: RequestInit) => {
+    const { key } = JSON.parse(String(init.body))
+    keys.push(key)
+    return key === 'held' ? held : Promise.resolve(new Response('ok'))
+  }) as typeof fetch)
+
+  const running = notify({ key: 'held', title: 'held', body: 'x' })
+  await Promise.resolve()
+  const drain = retryPendingIncidents()
+  let sent: number | undefined
+  void drain.then((count) => {
+    sent = count
+  })
+  const later = notify({ key: 'later', title: 'later', body: 'x' })
+  try {
+    t.mock.timers.tick(4_999)
+    await setImmediate()
+    assert.equal(sent, undefined, 'the drain can still acquire the lock')
+    t.mock.timers.tick(1)
+    await setImmediate()
+    assert.equal(sent, 0, 'the drain returns while the lock is still held')
+    assert.deepEqual(keys, ['held'])
+  } finally {
+    finish(new Response('ok'))
+    await Promise.all([running, drain, later])
+  }
+  assert.deepEqual(keys, ['held', 'later'])
+  assert.equal(await retryPendingIncidents(), 1)
+  assert.deepEqual(keys, ['held', 'later', 'pending'])
+})
+
+test('superseded queued updates send only the latest payload once before the next tick', async (t) => {
+  let finish!: (response: Response) => void
+  const held = new Promise<Response>((resolve) => {
+    finish = resolve
+  })
+  const titles: string[] = []
+  let fail = true
+  t.mock.method(globalThis, 'fetch', ((_url: unknown, init: RequestInit) => {
+    const { title } = JSON.parse(String(init.body))
+    titles.push(title)
+    if (title === 'held') return held
+    return Promise.resolve(fail ? new Response('unavailable', { status: 503 }) : new Response('ok'))
+  }) as typeof fetch)
+
+  const running = notify({ key: 'held', title: 'held', body: 'x' })
+  await Promise.resolve()
+  const queued = ['superseded', 'latest', 'latest'].map((title) => notify({ key: 'race', title, body: 'x' }))
+  finish(new Response('ok'))
+  await Promise.all([running, ...queued])
+  assert.deepEqual(titles, ['held', 'latest'])
+  const row = getDb().prepare('SELECT pending, attempts FROM incidents WHERE key = ?').get('race') as {
+    pending: string
+    attempts: number
+  }
+  assert.equal(JSON.parse(row.pending).title, 'latest')
+  assert.equal(row.attempts, 1)
+  fail = false
+  assert.equal(await retryPendingIncidents(), 1)
+  assert.deepEqual(titles, ['held', 'latest', 'latest'])
+})
+
+test('in-flight firing cannot erase a newer resolution and sends are serialized', async (t) => {
+  let finish!: (response: Response) => void
+  const bodies: string[] = []
+  t.mock.method(globalThis, 'fetch', ((_url: unknown, init: RequestInit) => {
+    bodies.push(String(init.body))
+    if (bodies.length === 1)
+      return new Promise<Response>((resolve) => {
+        finish = resolve
+      })
+    return Promise.resolve(new Response('ok'))
+  }) as typeof fetch)
+  const firing = notify({ key: 'race', title: 'failure', body: 'x' })
+  await Promise.resolve()
+  const resolution = resolveIncident('race')
+  const retry = retryPendingIncidents()
+  await Promise.resolve()
+  assert.equal(bodies.length, 1)
+  finish(new Response('ok'))
+  await Promise.all([firing, resolution, retry])
+  assert.deepEqual(
+    bodies.map((body) => JSON.parse(body).status),
+    ['firing', 'resolved'],
+  )
+  assert.equal(
+    (getDb().prepare('SELECT pending FROM incidents WHERE key = ?').get('race') as { pending: string | null }).pending,
+    null,
+  )
 })

@@ -19,6 +19,7 @@ import { cooldownFor, memberVerdict, reviewExpected } from '../gitops/policy-inp
 import { securityFixFor } from '../security/act.ts'
 import { canRestore } from '../restore/index.ts'
 import type { Magnitude } from '../versions/patterns.ts'
+import { compareKeys, versionKey } from '../versions/key.ts'
 
 /**
  * Where one update stands, read from the database: its class, every hold, which of them a
@@ -58,6 +59,8 @@ export interface UpdateHolds {
   /** Holds a standing rule waives. */
   waived: Hold[]
   status: ShipStatus
+  /** How old the release is, and how old it must be to ship on its own. */
+  cooldown: { ageMs: number; requiredMs: number }
 }
 
 interface VerdictRow {
@@ -135,11 +138,15 @@ function draftedAt(updateId: number): string | null {
 export function holdsForRow(row: HoldRow, policy: Policy = loadPolicy().policy, now = Date.now()): UpdateHolds {
   const db = getDb()
   const v = verdictFor(row)
-  const state = memberVerdict({ ...v, detected_at: row.detected_at }, reviewExpected(policy), now)
   const img = db
     .prepare(`SELECT review_label, base_dockerfile FROM images WHERE stack = ? AND service = ?`)
     .get(row.stack, row.service) as { review_label: string | null; base_dockerfile: string | null } | undefined
   const fix = securityFixFor(row.id, policy)
+  // The wait for a review starts when one was first due. That is detection, except for an
+  // update that turned out to be a fix later: until then its reading may have been put off
+  // because an older version was ahead of it (`readingCanWait`).
+  const due = fix && fix.verifiedAt > row.detected_at ? fix.verifiedAt : row.detected_at
+  const state = memberVerdict({ ...v, detected_at: due }, reviewExpected(policy), now)
 
   const verdict: HoldVerdict | null =
     state === 'present' && v.recommendation
@@ -176,6 +183,7 @@ export function holdsForRow(row: HoldRow, policy: Policy = loadPolicy().policy, 
     service: row.service,
     baseBuild: !!img?.base_dockerfile,
   }
+  const cooldown = cooldownFor(row, fix, policy, now)
   const status = shipStatus({
     ...input,
     target,
@@ -183,16 +191,89 @@ export function holdsForRow(row: HoldRow, policy: Policy = loadPolicy().policy, 
     approved: row.approved_at !== null && !draftPending,
     paused: policy.paused,
     snoozedUntil: row.snoozed_until,
-    cooldown: cooldownFor(row, fix, policy, now),
+    cooldown,
     now,
   })
   const all = applyRules(holdsFor(input), policy.rules, target)
-  return { row, cls, holds: blocking(all), waived: all.filter((h) => h.waivedBy), status }
+  return { row, cls, holds: blocking(all), waived: all.filter((h) => h.waivedBy), status, cooldown }
+}
+
+/** Newer version first; where two tags cannot be ordered, the later detection. */
+function newestFirst(a: HoldRow, b: HoldRow): number {
+  const ka = versionKey(a.to_tag)
+  const kb = versionKey(b.to_tag)
+  const byVersion = ka && kb ? compareKeys(kb, ka) : null
+  return byVersion || b.detected_at.localeCompare(a.detected_at) || b.id - a.id
+}
+
+/**
+ * Which of one service's live updates the ship pass works on, and any question is about.
+ *
+ * There is more than one when the newest release is still cooling down and an older one has
+ * finished (src/scan/targets.ts). In order: the one you said ship to; a verified security fix
+ * that has waited long enough, even if its review is still coming, so that an ordinary
+ * update does not go ahead of it; the newest that is ready; the newest that has at least
+ * finished its cooldown; the newest.
+ */
+export function shippingTarget(
+  rows: readonly HoldRow[],
+  policy: Policy = loadPolicy().policy,
+  now = Date.now(),
+): HoldRow {
+  if (rows.length === 1) return rows[0]!
+  const all = [...rows].sort(newestFirst).map((row) => ({ row, h: holdsForRow(row, policy, now) }))
+  const ready = all.filter((x) => x.h.status.status === 'ready')
+  const cooled = all.filter((x) => x.h.cooldown.ageMs >= x.h.cooldown.requiredMs)
+  const pick =
+    ready.find((x) => x.row.approved_at !== null) ??
+    cooled.find((x) => x.h.status.status !== 'decision' && securityFixFor(x.row.id, policy) !== null) ??
+    ready[0] ??
+    cooled[0] ??
+    all[0]!
+  return pick.row
+}
+
+/** The live update this one waits behind, or null when it is the one being worked on. */
+export function shipsBehind(id: number, policy: Policy = loadPolicy().policy, now = Date.now()): HoldRow | null {
+  const rows = getDb()
+    .prepare(
+      `SELECT ${HOLD_COLUMNS} FROM updates u JOIN updates me ON me.stack = u.stack AND me.service = u.service
+        WHERE me.id = ? AND me.state = 'detected' AND u.state = 'detected' AND COALESCE(u.detail, '') != 'rolling'`,
+    )
+    .all(id) as HoldRow[]
+  if (rows.length < 2 || !rows.some((r) => r.id === id)) return null
+  const target = shippingTarget(rows, policy, now)
+  return target.id === id ? null : target
+}
+
+/** A reading is due this long before a release could ship: longer than a review is waited for. */
+const READING_LEAD_MS = 24 * 60 * 60_000
+
+/**
+ * Whether paying for this update's review now would be early: another version of the service
+ * is ahead of it, and it is still more than a day from shipping. A project that releases
+ * daily would otherwise have two versions read a day, and the newest one's reading is thrown
+ * away as soon as the version ahead ships and moves the range it was about.
+ */
+export function readingCanWait(id: number, policy: Policy = loadPolicy().policy, now = Date.now()): boolean {
+  if (!shipsBehind(id, policy, now)) return false
+  const h = holdsForUpdate(id, policy)
+  return !!h && h.cooldown.requiredMs - h.cooldown.ageMs > READING_LEAD_MS
 }
 
 export function holdsForUpdate(id: number, policy?: Policy): UpdateHolds | null {
   const row = getDb().prepare(`SELECT ${HOLD_COLUMNS} FROM updates u WHERE u.id = ?`).get(id) as HoldRow | undefined
   return row ? holdsForRow(row, policy) : null
+}
+
+/** Live updates by service, in the order given. */
+export function byService<T extends { stack: string; service: string }>(rows: readonly T[]): Map<string, T[]> {
+  const out = new Map<string, T[]>()
+  for (const r of rows) {
+    const k = `${r.stack}/${r.service}`
+    out.set(k, [...(out.get(k) ?? []), r])
+  }
+  return out
 }
 
 /**
@@ -228,13 +309,10 @@ export function currentDecisions(policy: Policy = loadPolicy().policy, now = Dat
     )
     .all() as HoldRow[]
 
-  // The newest target per service; an older detection it overtook is not a question.
-  const seen = new Set<string>()
+  // One update per service: the one that would ship. Another version of it is not a question.
   const byStack = new Map<string, { row: HoldRow; holds: Hold[]; repo: string }[]>()
-  for (const r of rows) {
-    const svc = `${r.stack}/${r.service}`
-    if (seen.has(svc)) continue
-    seen.add(svc)
+  for (const live of byService(rows).values()) {
+    const r = shippingTarget(live, policy, now)
     let repo: string
     try {
       repo = repositoryOf(r.image)

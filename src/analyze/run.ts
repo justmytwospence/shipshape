@@ -16,6 +16,7 @@ import {
 } from './screen/run.ts'
 import { backoffUntil } from '../backoff.ts'
 import { llmConfigured } from './client.ts'
+import { readingCanWait } from '../updates/holds.ts'
 
 /**
  * Reading the changelog of every update that wants a verdict.
@@ -199,6 +200,7 @@ export function pendingAnalysis(limit: number): PendingAnalysis[] {
   // ordering above, so it supplies the priority and the service whose labels apply.
   const byKey = new Map<string, PendingAnalysis>()
   for (const r of rows) {
+    if (!r.rerun && readingCanWait(r.update_id)) continue
     const key = `${r.image}\u0000${r.from_tag}\u0000${r.to_tag}`
     const seen = byKey.get(key)
     if (seen) {

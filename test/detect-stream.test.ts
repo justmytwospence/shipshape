@@ -78,6 +78,7 @@ test('n8n on stable 2.38.4 is offered the patch, not the beta', async (t) => {
   const d = await detect(svc('n8n', 'n8n', 'n8nio/n8n:2.38.4', 'semver'))
   assert.equal(d.status, 'update')
   assert.equal(d.status === 'update' && d.tag, '2.38.5')
+  assert.deepEqual(d.status === 'update' && d.candidates, [{ tag: '2.38.5', magnitude: 'patch' }], 'nor as a fallback')
   assert.match((d.status === 'update' && d.stream) || '', /stable stream/)
   assertAllMocked(h)
 })

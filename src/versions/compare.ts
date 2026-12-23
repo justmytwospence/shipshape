@@ -92,6 +92,24 @@ export function selectUpdate(opts: SelectOptions): Comparison {
   return { status: 'update', tag: best.raw, magnitude: classify(current, best, kind) }
 }
 
+export interface NewerTag {
+  tag: string
+  magnitude: Magnitude
+}
+
+/**
+ * Every tag `selectUpdate` could have chosen, newest first, each with the size of its own
+ * jump. The first is the one it did choose; the rest are what a service can still move to
+ * while that one is too new to ship (src/scan/targets.ts).
+ */
+export function newerTags(opts: SelectOptions): NewerTag[] {
+  const current = parseTag(opts.currentTag, opts.kind, opts.regex)
+  if (!current) return []
+  return intermediateTags(opts)
+    .reverse()
+    .map((tag) => ({ tag, magnitude: classify(current, parseTag(tag, opts.kind, opts.regex)!, opts.kind) }))
+}
+
 /** Every newer tag in the series, oldest first. The changelog assembler hands Claude the
  *  full set of intermediate releases rather than just the endpoints, so a summary covers
  *  what actually accumulated across the gap. */

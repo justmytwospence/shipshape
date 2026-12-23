@@ -12,7 +12,9 @@ import { closeLocalChange, closeStaleDrafts, draftFor } from './drafts.ts'
 import type { DeployTarget } from '../deploy/types.ts'
 import { buildableServices, stackPeers, withNamespacePeers } from '../compose/topology.ts'
 import { enqueueDeploy } from '../deploy/queue.ts'
-import { logRetired, retireOvertaken, type Retired } from '../updates/overtaken.ts'
+import { logRetired, retireOvertaken, retireSiblings, type Retired } from '../updates/overtaken.ts'
+import { checkService } from '../scan/index.ts'
+import { background } from '../lifecycle.ts'
 import type { UpdateHolds } from '../updates/holds.ts'
 import { canRestore, restorePointsFor, takeRestorePoint } from '../restore/index.ts'
 import { notify } from '../notify/index.ts'
@@ -541,6 +543,7 @@ async function recordShipped(prId: number, mergeSha: string, group: UpdateGroup,
   target.build = buildableServices(stack, target.services, policy)
 
   let retired: Retired[] = []
+  let recheck: { stack: string; service: string }[] = []
   db.transaction(() => {
     db.prepare(`UPDATE prs SET state = 'merged', merged_at = ?, merge_commit_sha = ? WHERE id = ?`).run(
       now,
@@ -550,6 +553,7 @@ async function recordShipped(prId: number, mergeSha: string, group: UpdateGroup,
     const mark = db.prepare(`UPDATE updates SET state = 'merged', updated_at = ? WHERE id = ?`)
     for (const m of members) mark.run(now, m.id)
     retired = retireOvertaken(now)
+    recheck = retireSiblings(members, now)
     enqueueDeploy({ prId, target, now, status: 'pending' })
   })()
   logRetired(retired)
@@ -582,4 +586,7 @@ async function recordShipped(prId: number, mergeSha: string, group: UpdateGroup,
     message: `shipped ${stack}: ${changeText(members, { named: true })}`,
     detail: `deploying ${names}${restorePointsFor(prId).length > 0 ? ', restore point taken' : ''}`,
   })
+  // The newer version that was waiting behind this one is offered again from here, rather
+  // than going missing until the next sweep.
+  for (const s of recheck) background(checkService(s.stack, s.service), `check of ${s.stack}/${s.service}`, 'scan')
 }

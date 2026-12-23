@@ -67,9 +67,21 @@ registry's publish date where it gives one, else when shipshape first saw the ta
 move counts from when it was seen. A broken or hijacked release usually surfaces within days,
 and a week of nothing shipping is cheap. A ship you press is not held.
 
+A project can release more often than that, so that its newest release is never old enough. A
+service that ships on its own then moves to the newest version that _is_: the newest release and
+that one are both listed, the newest waiting for the older to go first, and once that has
+shipped the newest is offered again from there. The service stays about a week behind instead of
+standing still. You can ship the newest one yourself at any time. A version you skipped, or one
+that was rolled back, is not replaced by an older one; the next release to come of age is
+offered instead. A service that always asks is only ever offered the newest, and so are services
+updated together with one. A moving digest has no older version to fall back on, so an image
+rebuilt under the same tag more often than the cooldown still waits.
+
 A verified security fix waits `security.fix_cooldown_days` (default 2) instead, and a fix for
 a critical, KEV-listed or exploited incident does not wait at all. Release notes never shorten
-the wait: "security release" is exactly what a hostile release would say.
+the wait: "security release" is exactly what a hostile release would say. For a service an
+incident exposes, the newest version past that shorter wait is offered and checked too, so
+frequent releases do not hold up its fix either.
 
 ## Rules
 

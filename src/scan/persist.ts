@@ -6,8 +6,10 @@ import type { Detection } from '../detect.ts'
 import { checkDigest, shortDigest, type DigestCheck } from '../digests.ts'
 import { classFor } from '../policy.ts'
 import type { TagInfo } from '../registry/index.ts'
+import type { NewerTag } from '../versions/compare.ts'
 import type { Magnitude } from '../versions/patterns.ts'
 import { LIVE_STATES, REFUSED_STATES, sqlIn } from '../updates/state.ts'
+import { chooseTargets } from './targets.ts'
 
 const LIVE_IN = sqlIn(LIVE_STATES)
 
@@ -30,6 +32,35 @@ function liveRows(stack: string, service: string): UpdateRow[] {
 }
 
 /**
+ * A version refused from an older tag is still refused once the service has moved up to a
+ * version in between, which it does on its own while the refused one was the newest on offer.
+ * The refusal is copied onto the new starting point, so it is found, shown and undone (Retry)
+ * exactly like the original. Its last word counts: one that was put back in the queue is not
+ * a refusal any more. Digest moves are left alone; theirs name one image, not a version.
+ */
+function carryRefusal(stack: string, service: string, fromTag: string, toTag: string): void {
+  if (toTag.includes('@')) return
+  const db = getDb()
+  const rows = db
+    .prepare(
+      `SELECT id, from_tag, state FROM updates WHERE stack = ? AND service = ? AND to_tag = ?
+        ORDER BY updated_at DESC, id DESC`,
+    )
+    .all(stack, service, toTag) as { id: number; from_tag: string; state: string }[]
+  const last = rows[0]
+  if (!last || !(REFUSED_STATES as readonly string[]).includes(last.state)) return
+  if (rows.some((r) => r.from_tag === fromTag)) return
+  // Already seen: a failure somebody dealt with is not a new one in the inbox.
+  db.prepare(
+    `INSERT INTO updates (stack, service, image, from_tag, to_tag, magnitude, tier, state, detail,
+                          detected_at, updated_at, acked_at)
+     SELECT stack, service, image, ?, to_tag, magnitude, tier, state, detail,
+            detected_at, updated_at, COALESCE(acked_at, updated_at)
+       FROM updates WHERE id = ?`,
+  ).run(fromTag, last.id)
+}
+
+/**
  * Has this exact upgrade already been tried and rolled back?
  *
  * A rollback puts the old tag back in the compose file, which means the very next scan
@@ -47,6 +78,7 @@ export function refusedTarget(
   fromTag: string,
   toTag: string,
 ): { id: number; state: string; detail: string | null } | null {
+  carryRefusal(stack, service, fromTag, toTag)
   return (getDb()
     .prepare(
       `SELECT id, state, detail FROM updates
@@ -127,6 +159,13 @@ function insertUpdate(opts: {
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(stack, service, from_tag, to_tag) DO UPDATE SET
          state = excluded.state, tier = excluded.tier, updated_at = excluded.updated_at,
+         -- A version that was retired and is on offer again (it has now aged past the
+         -- cooldown) starts afresh: its review is waited for from now, and neither an old Ship
+         -- nor an old question carries over. A digest's age is counted from detected_at.
+         detected_at = CASE WHEN updates.state = 'superseded' AND updates.magnitude != 'digest'
+                            THEN excluded.detected_at ELSE updates.detected_at END,
+         approved_at = CASE WHEN updates.state = 'superseded' THEN NULL ELSE updates.approved_at END,
+         decision_since = CASE WHEN updates.state = 'superseded' THEN NULL ELSE updates.decision_since END,
          -- Re-detection is a fresh observation, so the reason the row was last retired
          -- ('pr-closed', 'newer target X') must not survive into it and be read as the
          -- reason it is open now.
@@ -147,11 +186,86 @@ function insertUpdate(opts: {
     )
 }
 
+/**
+ * Already known: touch and stay silent -- this is the idempotence guarantee.
+ *
+ * But the tier is re-derived every scan rather than frozen at insert time. Labels live in the
+ * compose files precisely so that editing one takes effect without recreating anything; if the
+ * tier were only ever set on insert, adding `shipshape.class: frozen` to a service with an
+ * outstanding update would silently do nothing until that update happened to be superseded.
+ */
+function touchTarget(svc: ScannedService, row: UpdateRow, tier: string): string {
+  const db = getDb()
+  const now = new Date().toISOString()
+  if (row.tier === tier) {
+    db.prepare(`UPDATE updates SET updated_at = ? WHERE id = ?`).run(now, row.id)
+    return 'unchanged'
+  }
+  const nextState = tier === 'frozen' ? 'frozen' : row.state === 'frozen' ? 'detected' : row.state
+  db.prepare(`UPDATE updates SET tier = ?, state = ?, updated_at = ? WHERE id = ?`).run(tier, nextState, now, row.id)
+  logEvent({
+    level: 'info',
+    kind: 'policy',
+    stack: svc.stack,
+    service: svc.service,
+    message: `policy changed: ${row.tier} -> ${tier}`,
+  })
+  return 'retiered'
+}
+
+/** Offer a version that has no live row yet, unless it was refused before. */
+function offerTarget(
+  svc: ScannedService,
+  currentTag: string,
+  target: NewerTag,
+  tier: string,
+  d: Extract<Detection, { status: 'update' }>,
+): string {
+  if (tier === 'skip') return 'skipped'
+
+  // Already answered: rolled back, or dismissed by hand. Touch it so the row does not
+  // look abandoned and say so on the services page, but do not offer it again --
+  // re-detecting a refusal as news is how an automatic loop reapplies the thing that
+  // broke, and how "no thanks" lasts only until the next scan.
+  const dead = refusedTarget(svc.stack, svc.service, currentTag, target.tag)
+  if (dead) {
+    getDb().prepare(`UPDATE updates SET updated_at = ? WHERE id = ?`).run(new Date().toISOString(), dead.id)
+    const why =
+      dead.state === 'skipped'
+        ? (dead.detail ?? `${target.tag} was dismissed`)
+        : (dead.detail ?? `${target.tag} failed to deploy`)
+    setImageStatus(svc, dead.state === 'skipped' ? 'dismissed' : 'update-failed', why)
+    return dead.state === 'skipped' ? 'dismissed' : 'known-failed'
+  }
+
+  insertUpdate({
+    svc,
+    fromTag: currentTag,
+    toTag: target.tag,
+    magnitude: target.magnitude,
+    tier,
+    state: tier === 'frozen' ? 'frozen' : 'detected',
+    detail: svc.fork ? 'fork' : undefined,
+  })
+  const notes = [
+    `tier=${tier}`,
+    d.via === 'releases' ? 'via release probing' : null,
+    d.stream ?? null,
+    target.tag === d.tag ? null : `old enough to ship while ${d.tag} waits`,
+  ]
+  logEvent({
+    level: 'info',
+    kind: 'scan',
+    stack: svc.stack,
+    service: svc.service,
+    message: `update available: ${currentTag} -> ${target.tag} (${target.magnitude})`,
+    detail: notes.filter(Boolean).join(', '),
+  })
+  return 'update'
+}
+
 /** Returns a short outcome key used for the scan summary counts. */
 export async function persist(svc: ScannedService, d: Detection, policy: Policy): Promise<string> {
-  const now = new Date().toISOString()
-  const db = getDb()
-
   switch (d.status) {
     case 'update': {
       setImageStatus(svc, null, null)
@@ -166,75 +280,27 @@ export async function persist(svc: ScannedService, d: Detection, policy: Policy)
         dormant: svc.dormant,
       })
 
-      const same = existing.find((r) => r.from_tag === currentTag && r.to_tag === d.tag)
-      if (same) {
-        // Already known: touch and stay silent -- this is the idempotence guarantee.
-        //
-        // But the tier is re-derived every scan rather than frozen at insert time.
-        // Labels live in the compose files precisely so that editing one takes effect
-        // without recreating anything; if the tier were only ever set on insert, adding
-        // `shipshape.class: frozen` to a service with an outstanding update would
-        // silently do nothing until that update happened to be superseded.
-        if (same.tier !== tier) {
-          const nextState = tier === 'frozen' ? 'frozen' : same.state === 'frozen' ? 'detected' : same.state
-          db.prepare(`UPDATE updates SET tier = ?, state = ?, updated_at = ? WHERE id = ?`).run(
-            tier,
-            nextState,
-            now,
-            same.id,
-          )
-          logEvent({
-            level: 'info',
-            kind: 'policy',
-            stack: svc.stack,
-            service: svc.service,
-            message: `policy changed: ${same.tier} -> ${tier}`,
-          })
-          return 'retiered'
-        }
-        db.prepare(`UPDATE updates SET updated_at = ? WHERE id = ?`).run(now, same.id)
-        return 'unchanged'
-      }
-
+      const targets = chooseTargets({
+        svc,
+        d,
+        cls: tier,
+        policy,
+        refused: (tag) => refusedTarget(svc.stack, svc.service, currentTag, tag) !== null,
+      })
       for (const r of existing) {
+        if (r.from_tag === currentTag && targets.some((t) => t.tag === r.to_tag)) continue
         supersede(r.id, r.to_tag === d.tag ? 'rebased on new current tag' : `newer target ${d.tag}`)
       }
 
-      if (tier === 'skip') return 'skipped'
-
-      // Already answered: rolled back, or dismissed by hand. Touch it so the row does not
-      // look abandoned and say so on the services page, but do not offer it again --
-      // re-detecting a refusal as news is how an automatic loop reapplies the thing that
-      // broke, and how "no thanks" lasts only until the next scan.
-      const dead = refusedTarget(svc.stack, svc.service, currentTag, d.tag)
-      if (dead) {
-        db.prepare(`UPDATE updates SET updated_at = ? WHERE id = ?`).run(now, dead.id)
-        const why =
-          dead.state === 'skipped'
-            ? (dead.detail ?? `${d.tag} was dismissed`)
-            : (dead.detail ?? `${d.tag} failed to deploy`)
-        setImageStatus(svc, dead.state === 'skipped' ? 'dismissed' : 'update-failed', why)
-        return dead.state === 'skipped' ? 'dismissed' : 'known-failed'
+      // The newest target speaks for the service in the summary, unless there is nothing new
+      // to say about it and there is about the older one.
+      let outcome: string | null = null
+      for (const target of targets) {
+        const known = existing.find((r) => r.from_tag === currentTag && r.to_tag === target.tag)
+        const said = known ? touchTarget(svc, known, tier) : offerTarget(svc, currentTag, target, tier, d)
+        if (outcome === null || (said === 'update' && outcome !== 'retiered')) outcome = said
       }
-
-      insertUpdate({
-        svc,
-        fromTag: currentTag,
-        toTag: d.tag,
-        magnitude: d.magnitude as Magnitude,
-        tier,
-        state: tier === 'frozen' ? 'frozen' : 'detected',
-        detail: svc.fork ? 'fork' : undefined,
-      })
-      logEvent({
-        level: 'info',
-        kind: 'scan',
-        stack: svc.stack,
-        service: svc.service,
-        message: `update available: ${currentTag} -> ${d.tag} (${d.magnitude})`,
-        detail: `tier=${tier}${d.via === 'releases' ? ', via release probing' : ''}${d.stream ? `, ${d.stream}` : ''}`,
-      })
-      return 'update'
+      return outcome!
     }
 
     case 'up-to-date': {

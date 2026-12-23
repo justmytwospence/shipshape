@@ -60,7 +60,8 @@ The same card, with the same four answers, is on the update's page, in the
 Several things make an update wait without asking you anything:
 
 - **The cooldown.** A release must be seven days old (`ship.cooldown_days`) before it ships
-  on its own.
+  on its own. If an older version already is, that one goes first and the newest waits
+  **after** it.
 - **Review pending.** A reading is still coming, for up to six hours.
 - **A snooze.**
 - **Pause.** shipshape starts paused, and **Ships when you unpause** lists exactly what

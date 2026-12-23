@@ -12,19 +12,23 @@ import { parseImageRef } from '../images/ref.ts'
  */
 
 /**
- * When a release was published: the registry's own date where it gave one, else when
- * shipshape first saw the tag, else when the update was detected. Exported for the tests.
+ * When a tag was released: the registry's own date where it gave one, else when shipshape
+ * first saw it. Null for a tag it has never seen. The one source of a release's age: the
+ * scan chooses what to offer by it (src/scan/targets.ts) and the cooldown is counted from it.
  */
-function releasedAt(r: { image: string; to_tag: string; detected_at: string }): string {
-  const ref = parseImageRef(r.image)
-  const tag = r.to_tag.split('@')[0]!
+export function tagReleasedAt(ref: { registry: string; repository: string }, tag: string): string | null {
   const row = getDb()
     .prepare(`SELECT published_at, first_seen_at FROM tags_seen WHERE registry = ? AND repository = ? AND tag = ?`)
     .get(ref.registry, ref.repository, tag) as { published_at: string | null; first_seen_at: string } | undefined
+  return row?.published_at ?? row?.first_seen_at ?? null
+}
+
+/** When an update's release was published, else when the update was detected. */
+function releasedAt(r: { image: string; to_tag: string; detected_at: string }): string {
   // A digest move re-publishes an existing tag: the tag's date says nothing about the new
   // image, so its age is counted from when the move was seen.
   if (r.to_tag.includes('@')) return r.detected_at
-  return row?.published_at ?? row?.first_seen_at ?? r.detected_at
+  return tagReleasedAt(parseImageRef(r.image), r.to_tag) ?? r.detected_at
 }
 
 /**

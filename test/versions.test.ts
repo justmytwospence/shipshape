@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { selectUpdate, intermediateTags } from '../src/versions/compare.ts'
+import { selectUpdate, intermediateTags, newerTags } from '../src/versions/compare.ts'
 import { inferPattern, parseTag, classify } from '../src/versions/patterns.ts'
 
 test('plain semver picks the newest and classifies the slot', () => {
@@ -168,6 +168,21 @@ test('intermediate tags give the analyzer every release in the range', () => {
     }),
     ['2.17.1', '2.17.2', '2.18.0'],
   )
+})
+
+test('everything a service could move to is listed newest first, each with its own jump', () => {
+  const o = {
+    currentTag: '2.17.0-cpu',
+    availableTags: ['2.17.0-cpu', '2.17.1-cpu', '2.18.0-cpu', '2.19.0', '3.0.0-cpu', '2.16.0-cpu', '4.0.0-cpu'],
+    kind: 'semver-variant' as const,
+    tagInclude: '^[23]\\.',
+  }
+  assert.deepEqual(newerTags(o), [
+    { tag: '3.0.0-cpu', magnitude: 'major' },
+    { tag: '2.18.0-cpu', magnitude: 'minor' },
+    { tag: '2.17.1-cpu', magnitude: 'patch' },
+  ])
+  assert.deepEqual(selectUpdate(o), { status: 'update', ...newerTags(o)[0] })
 })
 
 test('pattern inference seeds the label migration from a real tag', () => {

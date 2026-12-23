@@ -263,6 +263,7 @@ export const PolicySchema = z.object({
       // ship you press is not held. A verified security fix waits
       // `security.fix_cooldown_days` instead, and one for a critical or exploited incident
       // does not wait at all.
+      // A newest release that is too new does not stop one that is old enough (scan/targets.ts).
       cooldown_days: z.number().min(0).max(90).default(7),
       // A ceiling so a misconfiguration ships a couple of things and stops.
       max_per_run: z.number().int().min(1).max(50).default(3),

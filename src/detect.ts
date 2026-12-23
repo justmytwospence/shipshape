@@ -7,7 +7,7 @@ import { isPackagingRepo } from './resolver/guards.ts'
 import { releaseIndex, type IndexedRelease } from './upstream/releases.ts'
 import { versionKey } from './versions/key.ts'
 import { prereleaseExclusions, prereleaseStream } from './versions/stream.ts'
-import { selectUpdate, type Comparison } from './versions/compare.ts'
+import { newerTags, selectUpdate, type Comparison, type NewerTag } from './versions/compare.ts'
 import { inferPattern, isPatternKind, type PatternKind } from './versions/patterns.ts'
 
 /**
@@ -26,6 +26,11 @@ export type Detection =
       observed: TagInfo[]
       /** Which prerelease stream the service is on, and why, when that could be read. */
       stream?: string
+      /**
+       * Everything newer than the current tag that passed the pattern, the tag filter and the
+       * prerelease stream, newest first and `tag` included. Absent means only `tag`.
+       */
+      candidates?: NewerTag[]
     }
   | { status: 'up-to-date'; via: Source; observed: TagInfo[]; constrainedFrom?: string }
   /** Rolling or digest-pinned: compare digests, not tag strings. */
@@ -144,8 +149,14 @@ export async function detect(svc: ScannedService): Promise<Detection> {
     }
   }
 
-  const select = (available: string[]): Comparison =>
-    selectUpdate({ currentTag: ref.tag!, availableTags: available, kind, tagInclude, regex: tagInclude })
+  const options = (available: string[]) => ({
+    currentTag: ref.tag!,
+    availableTags: available,
+    kind,
+    tagInclude,
+    regex: tagInclude,
+  })
+  const select = (available: string[]): Comparison => selectUpdate(options(available))
 
   let cmp: Comparison = select(tags)
 
@@ -162,6 +173,7 @@ export async function detect(svc: ScannedService): Promise<Detection> {
   // the fetch costs nothing on the services that are up to date, which is most of them on
   // most scans.
   let stream: string | undefined
+  let candidates: NewerTag[] = []
   if (cmp.status === 'update') {
     const found = await prereleaseExclusionsFor(svc, ref, ref.tag, tags, releases)
     stream = found.basis
@@ -171,11 +183,12 @@ export async function detect(svc: ScannedService): Promise<Detection> {
       // A subset, so the worst this can do is report up-to-date. It never widens.
       cmp = select(tags.filter((t) => !found.excluded.has(t)))
     }
+    candidates = newerTags(options(tags.filter((t) => !found.excluded.has(t))))
   }
 
   switch (cmp.status) {
     case 'update':
-      return { status: 'update', tag: cmp.tag, magnitude: cmp.magnitude, via, observed, stream }
+      return { status: 'update', tag: cmp.tag, magnitude: cmp.magnitude, via, observed, stream, candidates }
     case 'up-to-date':
       return { status: 'up-to-date', via, observed, constrainedFrom: cmp.constrainedFrom }
     case 'unparseable-current':

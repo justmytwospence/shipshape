@@ -232,6 +232,8 @@ export interface SecurityFix {
   evidence: { type: string; name: string; from: string; to: string[] }[]
   /** Critical, or exploited in the wild (KEV, exploited, zero-day): skips the cooldown. */
   critical: boolean
+  /** When the first of them was verified. */
+  verifiedAt: string
 }
 
 /**
@@ -249,14 +251,23 @@ export function securityFixFor(updateId: number, policy: Policy = loadPolicy().p
 export function verifiedFix(updateId: number): SecurityFix | null {
   const row = getDb()
     .prepare(
-      `SELECT f.slug, f.evidence, i.title, i.severity, i.tags FROM security_fixes f JOIN security_incidents i ON i.slug = f.slug
+      `SELECT f.slug, f.evidence, f.verified_at, i.title, i.severity, i.tags FROM security_fixes f JOIN security_incidents i ON i.slug = f.slug
         WHERE f.update_id = ?`,
     )
-    .all(updateId) as { slug: string; evidence: string; title: string; severity: string | null; tags: string }[]
+    .all(updateId) as {
+    slug: string
+    evidence: string
+    verified_at: string
+    title: string
+    severity: string | null
+    tags: string
+  }[]
   if (row.length === 0) return null
   // The most serious incident it fixes speaks for it.
+  const verifiedAt = row.map((r) => r.verified_at).sort()[0]!
   const views = row.map((r) => ({
     slug: r.slug,
+    verifiedAt,
     title: r.title,
     evidence: JSON.parse(r.evidence) as SecurityFix['evidence'],
     critical: r.severity === 'critical' || exploited(JSON.parse(r.tags) as string[]),

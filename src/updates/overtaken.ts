@@ -1,5 +1,6 @@
 import { getDb } from '../db/index.ts'
 import { logEvent } from '../events.ts'
+import { LIVE_STATES, sqlIn } from './state.ts'
 
 /**
  * Retire merged updates that a later merge has overtaken.
@@ -54,6 +55,24 @@ export function logRetired(retired: Retired[]): void {
       detail: `${r.toTag} can no longer deploy on its own; ${r.byTag} carries the service past it`,
     })
   }
+}
+
+/**
+ * Retire what else was on offer for a service that just shipped (src/scan/targets.ts). Every
+ * such update starts from the tag the file no longer has, so none of them can ship as it is.
+ * Returns the services that had one, which are worth another look from where they are now.
+ */
+export function retireSiblings(
+  shipped: readonly { id: number; stack: string; service: string; to_tag: string }[],
+  now = new Date().toISOString(),
+): { stack: string; service: string }[] {
+  const retire = getDb().prepare(
+    `UPDATE updates SET state = 'superseded', detail = ?, updated_at = ?
+      WHERE stack = ? AND service = ? AND id != ? AND state IN ${sqlIn(LIVE_STATES)}`,
+  )
+  return shipped
+    .filter((s) => retire.run(`now on ${s.to_tag}`, now, s.stack, s.service, s.id).changes > 0)
+    .map((s) => ({ stack: s.stack, service: s.service }))
 }
 
 /** States that mean a later update's target really is what the file now says. */

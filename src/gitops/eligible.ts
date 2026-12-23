@@ -4,8 +4,17 @@ import { getDb } from '../db/index.ts'
 import { logEvent } from '../events.ts'
 import { scanRepo } from '../compose/scan.ts'
 import { forkConflictFor } from '../forks.ts'
-import { groupUpdates, makeLookups, type GroupMember, type UpdateGroup } from '../groups.ts'
-import { holdsForRow, HOLD_COLUMNS, type HoldRow, type UpdateHolds } from '../updates/holds.ts'
+import { groupUpdates, makeLookups, type UpdateGroup } from '../groups.ts'
+import {
+  byService,
+  holdsForRow,
+  HOLD_COLUMNS,
+  shippingTarget,
+  type HoldRow,
+  type UpdateHolds,
+} from '../updates/holds.ts'
+import { parseImageRef } from '../images/ref.ts'
+import { tagReleasedAt } from './policy-inputs.ts'
 import { composeFileFor, isFork } from '../images/rows.ts'
 
 /**
@@ -19,18 +28,19 @@ export function eligibleGroups(policy: Policy): UpdateGroup[] {
   const db = getDb()
   const rows = db
     .prepare(
-      `SELECT u.id, u.stack, u.service, u.image, u.from_tag, u.to_tag, u.magnitude, u.tier,
-              u.detail
+      `SELECT ${HOLD_COLUMNS}
        FROM updates u
        WHERE (u.state = 'detected' OR (u.state = 'frozen' AND u.approved_at IS NOT NULL))
          AND COALESCE(u.detail, '') != 'rolling'
          -- A ship of it was being pushed when shipshape last stopped: reconcilePushing says
          -- whether it landed, and until it has, shipping it again could land it twice.
+         -- The same goes for the service's other version on offer: it starts from the same tag.
          AND NOT EXISTS (SELECT 1 FROM pr_updates pu2 JOIN prs p2 ON p2.id = pu2.pr_id
-                         WHERE pu2.update_id = u.id AND p2.state = 'pushing')
+                         JOIN updates u2 ON u2.id = pu2.update_id
+                         WHERE u2.stack = u.stack AND u2.service = u.service AND p2.state = 'pushing')
        ORDER BY u.id`,
     )
-    .all() as (GroupMember & { detail: string | null })[]
+    .all() as HoldRow[]
 
   const wanted = rows.filter((r) => r.tier !== 'skip')
   if (wanted.length === 0) return []
@@ -60,11 +70,16 @@ export function eligibleGroups(policy: Policy): UpdateGroup[] {
         .slice(0, 300),
     })
   }
+  const { sourceRepoFor, groupLabelFor } = makeLookups(services)
+  const targets = oneTargetEach(
+    wanted.filter((r) => !isGone(r)),
+    policy,
+    (r) => groupLabelFor(r.stack, r.service) ?? sourceRepoFor(r.stack, r.service),
+  )
   // A fork whose last replay onto this very target conflicted, from this very pin, is
   // left alone: the replay would fail identically every poll. A changed pin or a newer
   // target is a new attempt (the forks guide, "When a rebase conflicts").
-  const candidates = wanted.filter((r) => {
-    if (isGone(r)) return false
+  const candidates = targets.filter((r) => {
     if (!isFork(r.stack, r.service)) return true
     const conflict = forkConflictFor(r.stack, r.service)
     if (!conflict) return true
@@ -74,8 +89,50 @@ export function eligibleGroups(policy: Policy): UpdateGroup[] {
   })
   if (candidates.length === 0) return []
 
-  const { sourceRepoFor, groupLabelFor } = makeLookups(services)
   return mergeApproved(groupUpdates(candidates, sourceRepoFor, groupLabelFor))
+}
+
+/**
+ * One update per service, where the scan offered two versions of it (src/scan/targets.ts).
+ *
+ * Companions -- one stack, one upstream, one version now -- must not come out of that on
+ * different versions, which `groupUpdates` would ship separately. When one of them was told
+ * to ship, the others go to the same version if they have it. When their own picks differ
+ * (one image was published minutes after the other, or only one was checked again), neither
+ * goes until the next scan offers them the same one.
+ */
+function oneTargetEach(rows: HoldRow[], policy: Policy, identityOf: (r: HoldRow) => string | null): HoldRow[] {
+  const live = byService(rows)
+  if ([...live.values()].every((l) => l.length === 1)) return rows
+
+  const picks = new Map([...live].map(([k, l]) => [k, shippingTarget(l, policy)]))
+  const companionsOf = (r: HoldRow) => {
+    const identity = identityOf(r)
+    if (!identity) return []
+    return [...picks].filter(
+      ([, q]) =>
+        q.stack === r.stack && q.service !== r.service && q.from_tag === r.from_tag && identityOf(q) === identity,
+    )
+  }
+  for (const p of [...picks.values()].filter((r) => r.approved_at !== null)) {
+    for (const [k, q] of companionsOf(p)) {
+      const same = q.approved_at === null && live.get(k)!.find((r) => r.to_tag === p.to_tag)
+      if (same) picks.set(k, same)
+    }
+  }
+  const several = (r: HoldRow) => live.get(`${r.stack}/${r.service}`)!.length > 1
+  return [...picks.values()]
+    .filter(
+      (p) =>
+        p.approved_at !== null ||
+        !companionsOf(p).some(
+          ([, q]) =>
+            q.to_tag !== p.to_tag &&
+            (several(p) || several(q)) &&
+            tagReleasedAt(parseImageRef(q.image), p.to_tag) !== null,
+        ),
+    )
+    .sort((a, b) => a.id - b.id)
 }
 
 /**

@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { json, mockFetch, status } from './helpers/http.ts'
 
 /**
  * Shipping, against real git: a bare origin, the live checkout cloned from it, and the
@@ -28,6 +29,9 @@ after(() => rmSync(dir, { recursive: true, force: true }))
 
 const { getDb } = await import('../src/db/index.ts')
 const { runShipPass, reconcilePushing, shipHooks } = await import('../src/gitops/ship.ts')
+const { drain } = await import('../src/lifecycle.ts')
+const { setMinSpacingForTests } = await import('../src/registry/http.ts')
+setMinSpacingForTests(0)
 
 const g = (cwd: string, args: string[]) =>
   execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8' }).trim()
@@ -168,6 +172,54 @@ test('a waiting update (cooldown, pause) is left alone and says nothing', async 
   const r = await runShipPass()
   assert.deepEqual([r.shipped, r.decisions, r.waiting], [0, 0, 1])
   assert.equal(g(origin, ['rev-parse', 'main']), before)
+})
+
+test('the version old enough ships while a newer one cools down, which is then offered from there', async (t) => {
+  setup([{ name: 'web' }])
+  const id = seed('web')
+  const db = getDb()
+  const day = (n: number) => new Date(Date.now() - n * 24 * 60 * 60_000).toISOString()
+  const tags = [
+    { name: '1.0.9', last_updated: day(1) },
+    { name: '1.0.1', last_updated: day(8) },
+    { name: '1.0.0', last_updated: day(20) },
+  ]
+  const seen = db.prepare(
+    `INSERT INTO tags_seen (registry, repository, tag, published_at, first_seen_at) VALUES ('docker.io', 'example/web', ?, ?, ?)`,
+  )
+  for (const x of tags) seen.run(x.name, x.last_updated, x.last_updated)
+  const newer = Number(
+    db
+      .prepare(
+        `INSERT INTO updates (stack, service, image, from_tag, to_tag, magnitude, tier, state, detected_at, updated_at)
+         VALUES ('web', 'web', 'example/web:1.0.0', '1.0.0', '1.0.9', 'patch', 'normal', 'detected', ?, ?)`,
+      )
+      .run(day(1), day(1)).lastInsertRowid,
+  )
+  writeFileSync(process.env.POLICY_FILE!, 'paused: false\nship:\n  cooldown_days: 7\n')
+  mockFetch(t, [
+    { url: /hub\.docker\.com\/v2\/repositories\/example\/web\/tags/, reply: () => json({ next: null, results: tags }) },
+    { url: /./, reply: () => status(404) },
+  ])
+
+  const r = await runShipPass()
+  assert.deepEqual([r.shipped, r.waiting, r.failed], [1, 0, 0])
+  await drain()
+  assert.match(g(origin, ['show', 'main:web/docker-compose.yaml']), /example\/web:1\.0\.1/)
+  const rows = db.prepare(`SELECT id, from_tag, to_tag, state FROM updates ORDER BY id`).all() as Record<
+    string,
+    unknown
+  >[]
+  assert.deepEqual(
+    rows.map((x) => [x.from_tag, x.to_tag, x.state]),
+    [
+      ['1.0.0', '1.0.1', 'merged'],
+      ['1.0.0', '1.0.9', 'superseded'],
+      ['1.0.1', '1.0.9', 'detected'],
+    ],
+  )
+  assert.deepEqual([rows[0]!.id, rows[1]!.id], [id, newer])
+  assert.equal((await runShipPass()).shipped, 0, 'and it waits out its own cooldown')
 })
 
 test('ship.max_per_run caps one pass; the rest go on the next', async () => {

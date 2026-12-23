@@ -287,6 +287,15 @@ export function blocking(holds: readonly Hold[]): Hold[] {
   return holds.filter((h) => !h.waivedBy)
 }
 
+/**
+ * Whether anything of this service could ship without a person: its class does not ask, or a
+ * rule waives the asking. What it is about to move to may still be held on its own account.
+ */
+export function shipsUnasked(cls: ServiceClass, rules: readonly Rule[], m: RuleTarget): boolean {
+  if (cls === 'normal' || cls === 'stateful') return true
+  return cls === 'ask' && rules.some((r) => ruleMatches(r, m) && (r.waive as string[]).includes('ask'))
+}
+
 export type ShipStatus =
   | { status: 'ready' }
   | { status: 'waiting'; why: string }

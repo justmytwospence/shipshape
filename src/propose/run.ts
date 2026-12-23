@@ -10,6 +10,7 @@ import { sourceFor } from '../resolver/index.ts'
 import { parseImageRef } from '../images/ref.ts'
 import { buildBranch } from '../gitops/build.ts'
 import { eligibleGroups } from '../gitops/eligible.ts'
+import { shipsBehind } from '../updates/holds.ts'
 import { shipBranchFor } from '../gitops/body.ts'
 import { ensureWorkRepo, git, withGitLock } from '../gitops/repo.ts'
 import { blockFor, checkAndApply, composeAccepts, restore } from './commit.ts'
@@ -250,6 +251,8 @@ export function pickCandidate(
     // that came back with nothing to change.
     const needsWork = r.migration_steps ? (JSON.parse(r.migration_steps) as string[]).length > 0 : false
     if (!needsWork) continue
+    // Nor for a version another one ships ahead of: the draft would be cut from the wrong tag.
+    if (shipsBehind(r.updateId)) continue
     if (mode === 'auto') return { candidate: r, declined: null }
     declined ??= r
   }

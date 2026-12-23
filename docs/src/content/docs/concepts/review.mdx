@@ -137,3 +137,8 @@ What a reading costs is shown on Status, by model and stage. The monthly budget
 drafting, rule scoping and security extraction when it is reached; it never pauses shipping,
 which carries on without a reading. Calls to a custom endpoint are not priced and never count
 against the budget. To spend nothing, set `review.model: off`.
+
+When two versions of a service are on offer because the newest is
+[still cooling down](/shipshape/concepts/classes-and-holds/#cooldown), only the one that ships
+first is read. The newest is read once it is a day from shipping, or when you press **Read the
+changelog**.

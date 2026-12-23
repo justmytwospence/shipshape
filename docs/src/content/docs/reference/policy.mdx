@@ -102,7 +102,7 @@ This is what the first save writes: every key the Settings page edits, at its de
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `ship.cooldown_days` | number, 0 to 90 | `7` | How old a release must be before it ships on its own, so a broken or hijacked release can be noticed and pulled. A ship you press does not wait. |
+| `ship.cooldown_days` | number, 0 to 90 | `7` | How old a release must be before it ships on its own, so a broken or hijacked release can be noticed and pulled. When the newest is too new, the newest one old enough ships first. A ship you press does not wait. |
 | `ship.max_per_run` | integer, 1 to 50 | `3` | Ships per pass, so a mistake ships a few things and not the backlog. |
 
 ## `restore_points`

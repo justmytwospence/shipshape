@@ -4,7 +4,7 @@ import { forkConflictFor } from '../forks.ts'
 import { loadPolicy } from '../config.ts'
 import { env } from '../env.ts'
 import { normaliseClass, type Hold, type ServiceClass } from '../policy.ts'
-import { currentDecisions, holdsForRow, type Decision, type HoldRow } from './holds.ts'
+import { currentDecisions, holdsForRow, shipsBehind, type Decision, type HoldRow } from './holds.ts'
 import { changeUrl } from '../gitops/change.ts'
 import { restorePointsFor } from '../restore/index.ts'
 import { present, type Presentation } from './present.ts'
@@ -333,6 +333,8 @@ export function toView(u: RawUpdate, _repo?: string): UpdateView {
   // Only an update still on its way out has holds; a shipped one has nothing left to ask.
   const waiting = u.state === 'detected' && u.detail !== 'rolling'
   const held = waiting ? holdsForRow(u as unknown as HoldRow) : null
+  // Another version of the service is the one on its way out: this one asks nothing yet.
+  const ahead = held ? shipsBehind(u.id) : null
   const cls = normaliseClass(u.tier)
   const snoozed = !!u.snoozed_until && Date.parse(u.snoozed_until) > Date.now()
 
@@ -389,8 +391,8 @@ export function toView(u: RawUpdate, _repo?: string): UpdateView {
     change,
     holds: held?.holds ?? [],
     waived: held?.waived ?? [],
-    shipStatus: held ? held.status.status : null,
-    shipWhy: held && held.status.status === 'waiting' ? held.status.why : null,
+    shipStatus: ahead ? 'waiting' : held ? held.status.status : null,
+    shipWhy: ahead ? `after ${ahead.to_tag}` : held && held.status.status === 'waiting' ? held.status.why : null,
     reviewOff: reviewOffReason(loadPolicy().policy),
     snoozedUntil: snoozed ? u.snoozed_until : null,
     approvedAt: u.approved_at,

@@ -4,6 +4,12 @@ Every notable change to shipshape, newest first. Versions follow
 [Semantic Versioning](https://semver.org/). While the version is 0.x, a minor release may
 change behaviour or configuration; such changes are listed first, under **Breaking**.
 
+## [0.2.3](https://github.com/justmytwospence/shipshape/releases/tag/v0.2.3) - 2026-12-23
+
+### Fixes
+
+- **scan:** Ship the newest release past its cooldown ([ec18870](https://github.com/justmytwospence/shipshape/commit/ec188705780f76147b7eb9983fb80f3da52b3ab2))
+
 ## [0.2.2](https://github.com/justmytwospence/shipshape/releases/tag/v0.2.2) - 2026-12-21
 
 ### Features

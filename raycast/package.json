@@ -161,7 +161,7 @@
     "@types/react": "^19",
     "eslint": "^9",
     "prettier": "^3",
-    "typescript": "^5"
+    "typescript": "^7"
   },
   "scripts": {
     "build": "ray build",

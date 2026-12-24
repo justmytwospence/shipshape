@@ -159,7 +159,7 @@
     "@raycast/eslint-config": "^2.2.0",
     "@types/node": "^24",
     "@types/react": "^19",
-    "eslint": "^9",
+    "eslint": "^10",
     "prettier": "^3",
     "typescript": "^5"
   },
